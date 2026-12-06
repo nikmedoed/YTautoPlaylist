@@ -58,14 +58,16 @@ if (typeof chrome !== "undefined") {
   chrome.storage.local.set({ authStatus: false });
 }
 var currentToken = null;
-function clearToken() {
-  if (typeof chrome !== "undefined" && currentToken) {
-    chrome.identity.removeCachedAuthToken({ token: currentToken }, () => {
-    });
-  }
+async function clearToken() {
+  const token = currentToken;
   currentToken = null;
   if (typeof chrome !== "undefined") {
     chrome.storage.local.set({ authStatus: false });
+    if (token) {
+      await new Promise((resolve) => {
+        chrome.identity.removeCachedAuthToken({ token }, resolve);
+      });
+    }
   }
 }
 function signInUser() {
@@ -136,7 +138,7 @@ async function defaultCallApi(path, params = {}, method = "GET", body = null, re
   const resp = await fetch(url.toString(), init);
   if (!resp.ok) {
     if ((resp.status === 401 || resp.status === 403) && !retry) {
-      clearToken();
+      await clearToken();
       try {
         await signInUser();
       } catch (e) {

@@ -147,6 +147,7 @@ const managerSyncController = createPopupSyncController({
   pullBtn: elements.managerSyncPull,
   pushBtn: elements.managerSyncPush,
   restoreBtn: elements.managerSyncRestore,
+  replaceBtn: document.getElementById("managerSyncReplace"),
   sendMessage,
   setStatus,
   refreshState: () => managerStateController.loadState(),

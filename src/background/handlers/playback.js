@@ -132,10 +132,10 @@ export const playbackHandlers = {
       if (isCurrentTab && state.currentListId && state.currentVideoId) {
         await suspendPlayback();
         const presentation = await notifyState();
-        return { controlled: false, state: presentation };
+        return { controlled: false, ownsQueue: true, state: presentation };
       }
       const presentation = await getPresentationState();
-      return { controlled: false, state: presentation };
+      return { controlled: false, ownsQueue: isCurrentTab, state: presentation };
     }
     const currentListId = state.currentListId;
     const lists = state.lists || {};
@@ -165,7 +165,7 @@ export const playbackHandlers = {
     } else {
       presentation = await getPresentationState();
     }
-    return { controlled: false, state: presentation };
+    return { controlled: false, ownsQueue: isCurrentTab, state: presentation };
   },
 
   async "player:progress"(message) {
@@ -194,7 +194,14 @@ export const playbackHandlers = {
       return rejectInvalidVideo();
     }
     const tabId = sender?.tab?.id;
-    let state = await getState();
+    const state = await getState();
+    if (state.currentVideoId !== videoId && state.currentTabId !== tabId) {
+      return {
+        handled: false,
+        reason: "STALE_VIDEO_END",
+        state: await getPresentationState(),
+      };
+    }
     const hasSenderTabId = typeof tabId === "number" && Number.isInteger(tabId);
     const hasCurrentTabId =
       typeof state?.currentTabId === "number" &&
@@ -205,8 +212,7 @@ export const playbackHandlers = {
         await clearCurrentTab(state.currentTabId);
         await setCurrentTab(tabId);
         await notifyState();
-        state = await getState();
-      } else if (activeStatus.playing) {
+      } else {
         return {
           handled: false,
           reason: "OTHER_TAB_OWNS_PLAYBACK",
@@ -217,6 +223,7 @@ export const playbackHandlers = {
     return advanceToNext({
       tabId,
       videoId,
+      fromVideoEnd: true,
     });
   },
 

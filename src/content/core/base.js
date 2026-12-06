@@ -9,6 +9,8 @@ export const DEFAULT_LIST_ID = "default";
 export const state = {
   videoElement: null,
   controlsActive: false,
+  ownsPlaybackQueue: false,
+  watchNavigationPending: false,
   currentVideoId: null,
   lastReportedVideoId: null,
   lastUnavailableVideoId: null,
@@ -194,6 +196,7 @@ function hasInlineQueueItems() {
 }
 
 export function canHandlePlaybackActions() {
+  if (state.watchNavigationPending) return false;
   if (state.controlsActive) {
     return true;
   }

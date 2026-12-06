@@ -105,6 +105,8 @@ await replaceState({
       queue: [
         { id: 'oldVideo001', title: 'Old' },
         { id: 'nextVideo01', title: 'Next' },
+        { id: 'lastVideo01', title: 'Last' },
+        { id: 'extraVideo1', title: 'Extra' },
       ],
       currentIndex: 0,
       revision: 0,
@@ -114,6 +116,7 @@ await replaceState({
   currentListId: 'default',
   currentVideoId: 'oldVideo001',
   currentTabId: 111,
+  autoCollect: { nextAutoCollectAt: Date.now() + 60_000 },
 });
 
 const nextWithoutVideo = await playbackHandlers['playlist:playNext'](
@@ -127,7 +130,7 @@ assert.strictEqual(nextWithoutVideo.reason, 'INVALID_VIDEO');
 assert.strictEqual(stateAfterNoId.currentVideoId, 'oldVideo001');
 assert.deepStrictEqual(
   stateAfterNoId.lists.default.queue.map((entry) => entry.id),
-  ['oldVideo001', 'nextVideo01']
+  ['oldVideo001', 'nextVideo01', 'lastVideo01', 'extraVideo1']
 );
 console.log('play next commands without a video id are rejected');
 
@@ -141,3 +144,64 @@ assert.strictEqual(endedWithoutVideo.handled, false);
 assert.strictEqual(endedWithoutVideo.reason, 'INVALID_VIDEO');
 assert.strictEqual(stateAfterBadEnded.currentVideoId, 'oldVideo001');
 console.log('video-ended events without a video id are rejected');
+
+const navigations = [];
+globalThis.chrome.tabs.get = async (id) => ({
+  id,
+  url: 'https://www.youtube.com/watch?v=oldVideo001',
+});
+globalThis.chrome.tabs.update = async (id, update) => {
+  navigations.push(update.url);
+  return { id, url: update.url };
+};
+
+const sourceTab = { tab: { id: 111 } };
+globalThis.chrome.tabs.sendMessage = async () => ({ hasVideo: true, playing: false });
+const endedInOtherTab = await playbackHandlers['player:videoEnded'](
+  { videoId: 'oldVideo001' },
+  { tab: { id: 222 } }
+);
+assert.strictEqual(endedInOtherTab.reason, 'OTHER_TAB_OWNS_PLAYBACK');
+
+const ended = () => playbackHandlers['player:videoEnded'](
+  { videoId: 'oldVideo001' },
+  sourceTab
+);
+const results = await Promise.all([ended(), ended()]);
+assert.deepStrictEqual(results.map((result) => result.nextVideoId), ['nextVideo01', 'nextVideo01']);
+const duplicate = await ended();
+const stateAfterAdvance = await getState();
+
+assert.strictEqual(duplicate.reason, 'STALE_VIDEO_END');
+assert.deepStrictEqual(navigations, []);
+assert.strictEqual(stateAfterAdvance.currentVideoId, 'nextVideo01');
+assert.deepStrictEqual(stateAfterAdvance.history.map((entry) => entry.id), ['oldVideo001']);
+console.log('concurrent and late end events advance only the completed video');
+
+let tabVideoId = 'lastVideo01';
+globalThis.chrome.tabs.get = async (id) => ({
+  id,
+  url: `https://www.youtube.com/watch?v=${tabVideoId}`,
+});
+assert.strictEqual((await playbackHandlers['player:videoEnded'](
+  { videoId: 'nextVideo01' }, sourceTab
+)).reason, 'STALE_VIDEO_END');
+assert.strictEqual((await getState()).currentVideoId, 'nextVideo01');
+
+const start = (videoId) => playbackHandlers['player:videoStarted']({ videoId }, sourceTab);
+const finish = (videoId) => playbackHandlers['player:videoEnded']({ videoId }, sourceTab);
+// The active tab has changed video while the store still points at a previous item.
+const manualEnd = await finish('lastVideo01');
+assert.strictEqual(manualEnd.handled, true);
+assert.strictEqual(manualEnd.nextVideoId, 'extraVideo1');
+
+tabVideoId = 'extraVideo1';
+assert.strictEqual((await finish(tabVideoId)).handled, false);
+const completed = await getState();
+assert.strictEqual(completed.currentVideoId, null);
+assert.deepStrictEqual(completed.lists.default.queue.map((entry) => entry.id), ['nextVideo01']);
+assert.strictEqual(navigations.length, 0);
+const outsideQueue = await start('outside0001');
+assert.strictEqual(outsideQueue.controlled, false);
+assert.strictEqual(outsideQueue.ownsQueue, true);
+console.log('manual navigation advances from the chosen video and never wraps to a skipped entry');

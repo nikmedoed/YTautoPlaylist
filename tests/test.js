@@ -256,3 +256,9 @@ await import('./syncState.test.js');
 await import('./driveSync.test.js');
 await import('./syncStorage.test.js');
 await import('./settingsSync.test.js');
+// Isolate authentication globals and cached tokens from the other sync tests.
+const { execFileSync } = await import('node:child_process');
+const { fileURLToPath } = await import('node:url');
+execFileSync(process.execPath, [fileURLToPath(new URL('./driveClient.test.js', import.meta.url))], {
+  stdio: 'inherit',
+});

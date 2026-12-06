@@ -2,6 +2,18 @@
 import { chooseCloudVersion } from "./versions.js";
 const AUTO_REFRESH_MS = 2 * 60 * 1000;
 
+function friendlySyncError(error) {
+  const text = String(error || "");
+  if (/401|authError|invalid.*credentials|token unavailable|not signed in|OAuth|login required/i.test(text)) {
+    return "Нет доступа к облаку. Нажмите загрузку или выгрузку для входа.";
+  }
+  if (/403|insufficient.*permission|access.*denied/i.test(text)) {
+    return "Нет разрешения на доступ к Google Drive";
+  }
+  if (/fetch|network|offline/i.test(text)) return "Нет связи с облаком. Повторим автоматически.";
+  return "Не удалось синхронизировать данные";
+}
+
 function maxTimestamp(...values) {
   return Math.max(...values.map((value) => Number(value) || 0), 0);
 }
@@ -107,9 +119,9 @@ function describeSyncStatus(status) {
     drive.lastError,
   ].filter((error) => !isBenignSyncError(error));
   if (errors.length) {
-    const metaOverride = String(errors[0]).slice(0, 120);
-    return createSummary(metaOverride, "error", localUpdatedAt, remoteUpdatedAt, {
+    return createSummary(friendlySyncError(errors[0]), "error", localUpdatedAt, remoteUpdatedAt, {
       backupCount,
+      metaOverride: String(errors[0]),
     });
   }
   if (!remoteUpdatedAt) {
@@ -138,20 +150,16 @@ export function createPopupSyncController({
   pullBtn,
   pushBtn,
   restoreBtn,
+  replaceBtn = null,
   sendMessage,
   setStatus = () => {},
   refreshState = () => {},
 }) {
-  const replaceBtn = document.createElement("button");
-  replaceBtn.type = "button";
-  replaceBtn.className = "popup-sync__text-button";
-  replaceBtn.textContent = "Заменить из облака";
-  replaceBtn.title = "Полностью заменить локальные списки облачной версией";
-  pullBtn?.parentElement?.append(replaceBtn);
   if (restoreBtn) {
     restoreBtn.className = "popup-sync__text-button";
     restoreBtn.textContent = "Версии";
     restoreBtn.title = "Посмотреть и восстановить сохранённые версии";
+    restoreBtn.setAttribute("aria-label", restoreBtn.title);
   }
   if (pushBtn) {
     pushBtn.title = "Заменить облачные списки локальными (с сохранением облачной версии)";
@@ -254,30 +262,30 @@ export function createPopupSyncController({
         result?.playlistImported || result?.settingsImported
           ? "Данные загружены из облака"
           : { text: result?.driveReason === "local-pending"
-              ? "Конфликт: есть локальные изменения. Выберите замену из облака или сохранённую версию."
-              : result?.driveReason || "Списки уже актуальны", kind: "warning" },
+              ? "Есть локальные изменения. Замена из облака доступна на странице списков."
+              : result?.driveReason && !isBenignSyncError(result.driveReason)
+                ? friendlySyncError(result.driveReason)
+                : "Списки уже актуальны", kind: "warning" },
       true
     );
   });
 
   pushBtn?.addEventListener("click", () => {
-    if (!window.confirm("Заменить облачные списки списками с этого устройства? Текущая облачная версия будет сохранена.")) return;
     runAction(
       () => sendMessage("sync:pushLocal", { force: true }),
       (result) =>
         result?.drivePushed || result?.playlistPushed || result?.settingsPushed
           ? "Данные отправлены в облако"
-          : { text: result?.driveReason || "Не удалось отправить данные", kind: "error" }
+          : { text: friendlySyncError(result?.driveReason), kind: "error" }
     );
   });
 
-  replaceBtn.addEventListener("click", () => {
-    if (!window.confirm("Полностью заменить локальные списки из облака? Локальная копия будет сохранена перед заменой.")) return;
+  replaceBtn?.addEventListener("click", () => {
     runAction(
       () => sendMessage("sync:replaceLocalFromRemote"),
       (result) => result?.playlistImported
         ? "Локальные списки заменены из облака"
-        : { text: result?.driveReason || "Не удалось заменить списки", kind: "error" },
+        : { text: friendlySyncError(result?.driveReason), kind: "error" },
       true
     );
   });
@@ -291,7 +299,8 @@ export function createPopupSyncController({
       (result) =>
         result?.cancelled ? "Восстановление отменено" : result?.restored
           ? "Откат выполнен"
-          : { text: result?.reason || "Резервная версия не найдена", kind: "error" },
+          : { text: result?.reason === "no-playlist-backup"
+              ? "Резервная версия не найдена" : friendlySyncError(result?.reason), kind: "error" },
       true
     );
   });

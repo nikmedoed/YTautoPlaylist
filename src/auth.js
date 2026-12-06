@@ -4,13 +4,16 @@ if (typeof chrome !== "undefined") {
 }
 let currentToken = null;
 
-export function clearToken() {
-  if (typeof chrome !== "undefined" && currentToken) {
-    chrome.identity.removeCachedAuthToken({ token: currentToken }, () => {});
-  }
+export async function clearToken() {
+  const token = currentToken;
   currentToken = null;
   if (typeof chrome !== "undefined") {
     chrome.storage.local.set({ authStatus: false });
+    if (token) {
+      await new Promise((resolve) => {
+        chrome.identity.removeCachedAuthToken({ token }, resolve);
+      });
+    }
   }
 }
 

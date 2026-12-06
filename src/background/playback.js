@@ -1,5 +1,7 @@
 // Background playback coordinator. Contains tab selection, YouTube navigation, queue advancement, history playback, and postpone behavior.
 import {
+  buildPresentationState,
+  finishPlaybackVideo,
   getPresentationState,
   getState,
   markVideoWatched,
@@ -223,27 +225,50 @@ export async function playVideo(videoId, options = {}) {
   return workingState ? workingState : await getState();
 }
 
-export async function advanceToNext(options = {}) {
+const pendingAdvances = new Map();
+
+export function advanceToNext(options = {}) {
+  const key = `${options.fromVideoEnd ? "end" : "next"}:${options.tabId ?? ""}:${options.videoId ?? ""}`;
+  const existing = pendingAdvances.get(key);
+  if (existing) return existing;
+  const work = options.fromVideoEnd ? advanceAfterVideoEnd(options) : advanceVideo(options);
+  const advance = work.finally(() => pendingAdvances.delete(key));
+  pendingAdvances.set(key, advance);
+  return advance;
+}
+
+async function advanceAfterVideoEnd({ tabId, videoId }) {
+  const tab = await ensureTab(tabId);
+  if (!tab || parseVideoId(tab.pendingUrl || tab.url) !== videoId) {
+    return { handled: false, reason: "STALE_VIDEO_END" };
+  }
+  const { state, finished } = await finishPlaybackVideo(videoId, tabId);
+  if (!finished) return { handled: false, reason: "STALE_VIDEO_END" };
+  void notifyState();
+  dispatchNotifications().catch((err) => console.warn("Failed to dispatch notifications", err));
+  const nextVideoId = state.currentVideoId;
+  if (nextVideoId) {
+    ensureDefaultQueueFilled().catch((err) => {
+      console.error("Auto collection after advancing failed", err);
+    });
+  }
+  return { handled: Boolean(nextVideoId), nextVideoId, state: buildPresentationState(state) };
+}
+
+async function advanceVideo(options) {
   const before = await getState();
   const requestedId = options.videoId || null;
   const currentId = before.currentVideoId || null;
   let targetId = currentId || requestedId;
   let listId = before.currentListId || null;
-  const senderTabMatchesCurrent =
-    typeof options.tabId === "number" &&
-    Number.isInteger(options.tabId) &&
-    options.tabId === before.currentTabId;
-
   if (requestedId && requestedId !== currentId) {
     const requestedLocation = findVideoLocation(before, requestedId);
     if (!requestedLocation) {
-      if (!currentId || !senderTabMatchesCurrent) {
-        return {
-          handled: false,
-          reason: "VIDEO_MISMATCH",
-          state: await getPresentationState(),
-        };
-      }
+      return {
+        handled: false,
+        reason: "VIDEO_MISMATCH",
+        state: await getPresentationState(),
+      };
     } else {
       await setCurrentVideo(requestedId, requestedLocation.listId);
       targetId = requestedId;
@@ -268,22 +293,26 @@ export async function advanceToNext(options = {}) {
     listId = currentLocation.listId;
   }
 
-  await markVideoWatched(targetId, { listId });
-  await notifyState();
+  const after = await markVideoWatched(targetId, { listId });
+  const nextId = after.currentVideoId;
+  const hasNext = Boolean(nextId && nextId !== targetId);
+  if (hasNext) {
+    await playVideo(nextId, {
+      tabId: options.tabId ?? before.currentTabId,
+      stateHint: after,
+      ensureCurrent: false,
+    });
+  } else {
+    await notifyState(after);
+  }
   await dispatchNotifications();
-  const afterPresentation = await getPresentationState();
-  if (!afterPresentation.currentVideoId || afterPresentation.currentVideoId === targetId) {
-    return { handled: false, state: afterPresentation };
+  if (!hasNext) {
+    return { handled: false, state: buildPresentationState(after) };
   }
   ensureDefaultQueueFilled().catch((err) => {
     console.error("Auto collection after advancing failed", err);
   });
-  await playVideo(afterPresentation.currentVideoId, {
-    tabId: options.tabId || before.currentTabId,
-    ensureCurrent: false,
-  });
-  const finalPresentation = await getPresentationState();
-  return { handled: true, state: finalPresentation };
+  return { handled: true, state: await getPresentationState() };
 }
 
 export async function playFromHistory(options = {}) {

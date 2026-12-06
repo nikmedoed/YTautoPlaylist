@@ -3277,6 +3277,17 @@ async function chooseCloudVersion(sendMessage2) {
 
 // src/popup/modules/sync/index.js
 var AUTO_REFRESH_MS = 2 * 60 * 1e3;
+function friendlySyncError(error) {
+  const text = String(error || "");
+  if (/401|authError|invalid.*credentials|token unavailable|not signed in|OAuth|login required/i.test(text)) {
+    return "\u041D\u0435\u0442 \u0434\u043E\u0441\u0442\u0443\u043F\u0430 \u043A \u043E\u0431\u043B\u0430\u043A\u0443. \u041D\u0430\u0436\u043C\u0438\u0442\u0435 \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0443 \u0438\u043B\u0438 \u0432\u044B\u0433\u0440\u0443\u0437\u043A\u0443 \u0434\u043B\u044F \u0432\u0445\u043E\u0434\u0430.";
+  }
+  if (/403|insufficient.*permission|access.*denied/i.test(text)) {
+    return "\u041D\u0435\u0442 \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u044F \u043D\u0430 \u0434\u043E\u0441\u0442\u0443\u043F \u043A Google Drive";
+  }
+  if (/fetch|network|offline/i.test(text)) return "\u041D\u0435\u0442 \u0441\u0432\u044F\u0437\u0438 \u0441 \u043E\u0431\u043B\u0430\u043A\u043E\u043C. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043C \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438.";
+  return "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0438\u0440\u043E\u0432\u0430\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435";
+}
 function maxTimestamp(...values) {
   return Math.max(...values.map((value) => Number(value) || 0), 0);
 }
@@ -3353,9 +3364,9 @@ function describeSyncStatus(status) {
     drive.lastError
   ].filter((error) => !isBenignSyncError(error));
   if (errors.length) {
-    const metaOverride = String(errors[0]).slice(0, 120);
-    return createSummary(metaOverride, "error", localUpdatedAt, remoteUpdatedAt, {
-      backupCount
+    return createSummary(friendlySyncError(errors[0]), "error", localUpdatedAt, remoteUpdatedAt, {
+      backupCount,
+      metaOverride: String(errors[0])
     });
   }
   if (!remoteUpdatedAt) {
@@ -3383,22 +3394,18 @@ function createPopupSyncController({
   pullBtn,
   pushBtn,
   restoreBtn,
+  replaceBtn = null,
   sendMessage: sendMessage2,
   setStatus: setStatus2 = () => {
   },
   refreshState: refreshState2 = () => {
   }
 }) {
-  const replaceBtn = document.createElement("button");
-  replaceBtn.type = "button";
-  replaceBtn.className = "popup-sync__text-button";
-  replaceBtn.textContent = "\u0417\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430";
-  replaceBtn.title = "\u041F\u043E\u043B\u043D\u043E\u0441\u0442\u044C\u044E \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u043E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439";
-  pullBtn?.parentElement?.append(replaceBtn);
   if (restoreBtn) {
     restoreBtn.className = "popup-sync__text-button";
     restoreBtn.textContent = "\u0412\u0435\u0440\u0441\u0438\u0438";
     restoreBtn.title = "\u041F\u043E\u0441\u043C\u043E\u0442\u0440\u0435\u0442\u044C \u0438 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435 \u0432\u0435\u0440\u0441\u0438\u0438";
+    restoreBtn.setAttribute("aria-label", restoreBtn.title);
   }
   if (pushBtn) {
     pushBtn.title = "\u0417\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u043E\u0431\u043B\u0430\u0447\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u043C\u0438 (\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435\u043C \u043E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0438)";
@@ -3489,22 +3496,20 @@ function createPopupSyncController({
   pullBtn?.addEventListener("click", () => {
     runAction(
       () => sendMessage2("sync:pullRemote"),
-      (result) => result?.playlistImported || result?.settingsImported ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: result?.driveReason === "local-pending" ? "\u041A\u043E\u043D\u0444\u043B\u0438\u043A\u0442: \u0435\u0441\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F. \u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0437\u0430\u043C\u0435\u043D\u0443 \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430 \u0438\u043B\u0438 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u0443\u044E \u0432\u0435\u0440\u0441\u0438\u044E." : result?.driveReason || "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B", kind: "warning" },
+      (result) => result?.playlistImported || result?.settingsImported ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: result?.driveReason === "local-pending" ? "\u0415\u0441\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F. \u0417\u0430\u043C\u0435\u043D\u0430 \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430 \u043D\u0430 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435 \u0441\u043F\u0438\u0441\u043A\u043E\u0432." : result?.driveReason && !isBenignSyncError(result.driveReason) ? friendlySyncError(result.driveReason) : "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B", kind: "warning" },
       true
     );
   });
   pushBtn?.addEventListener("click", () => {
-    if (!window.confirm("\u0417\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u043E\u0431\u043B\u0430\u0447\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0441\u043F\u0438\u0441\u043A\u0430\u043C\u0438 \u0441 \u044D\u0442\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430? \u0422\u0435\u043A\u0443\u0449\u0430\u044F \u043E\u0431\u043B\u0430\u0447\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u0431\u0443\u0434\u0435\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0430.")) return;
     runAction(
       () => sendMessage2("sync:pushLocal", { force: true }),
-      (result) => result?.drivePushed || result?.playlistPushed || result?.settingsPushed ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E" : { text: result?.driveReason || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435", kind: "error" }
+      (result) => result?.drivePushed || result?.playlistPushed || result?.settingsPushed ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E" : { text: friendlySyncError(result?.driveReason), kind: "error" }
     );
   });
-  replaceBtn.addEventListener("click", () => {
-    if (!window.confirm("\u041F\u043E\u043B\u043D\u043E\u0441\u0442\u044C\u044E \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430? \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F \u0431\u0443\u0434\u0435\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0430 \u043F\u0435\u0440\u0435\u0434 \u0437\u0430\u043C\u0435\u043D\u043E\u0439.")) return;
+  replaceBtn?.addEventListener("click", () => {
     runAction(
       () => sendMessage2("sync:replaceLocalFromRemote"),
-      (result) => result?.playlistImported ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0437\u0430\u043C\u0435\u043D\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: result?.driveReason || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043A\u0438", kind: "error" },
+      (result) => result?.playlistImported ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0437\u0430\u043C\u0435\u043D\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: friendlySyncError(result?.driveReason), kind: "error" },
       true
     );
   });
@@ -3514,7 +3519,7 @@ function createPopupSyncController({
         const hash = await chooseCloudVersion(sendMessage2);
         return hash ? sendMessage2("sync:restoreCloudVersion", { hash }) : { cancelled: true };
       },
-      (result) => result?.cancelled ? "\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u043E" : result?.restored ? "\u041E\u0442\u043A\u0430\u0442 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D" : { text: result?.reason || "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430", kind: "error" },
+      (result) => result?.cancelled ? "\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u043E" : result?.restored ? "\u041E\u0442\u043A\u0430\u0442 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D" : { text: result?.reason === "no-playlist-backup" ? "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430" : friendlySyncError(result?.reason), kind: "error" },
       true
     );
   });

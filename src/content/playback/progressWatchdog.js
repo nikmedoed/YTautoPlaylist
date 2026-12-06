@@ -15,8 +15,6 @@ const PLAYBACK_WATCHDOG_INTERVAL_MS = 3000;
 const PLAYBACK_START_TIMEOUT_MS = 15000;
 const PLAYBACK_NO_SOURCE_TIMEOUT_MS = 7000;
 const VIDEO_END_FALLBACK_STABILITY_MS = 450;
-const VIDEO_END_NAVIGATION_PROGRESS = 97;
-const VIDEO_END_NAVIGATION_REMAINING_SECONDS = 2.5;
 const END_NEAR_PROGRESS = 99;
 const END_NEAR_REMAINING_SECONDS = 1.25;
 
@@ -233,26 +231,13 @@ function maybeTriggerVideoEndFallback(percent = null, context = {}, options = {}
     normalizedPercent !== null && normalizedPercent >= END_NEAR_PROGRESS;
   const reachedRemaining =
     Number.isFinite(remaining) && remaining <= END_NEAR_REMAINING_SECONDS;
-  const reachedNavigationProgress =
-    normalizedPercent !== null && normalizedPercent >= VIDEO_END_NAVIGATION_PROGRESS;
-  const reachedNavigationRemaining =
-    Number.isFinite(remaining) && remaining <= VIDEO_END_NAVIGATION_REMAINING_SECONDS;
-  const acceptsNavigationThreshold =
-    source === "navigation" || source === "seeked";
-  const likelyVideoEnd =
-    acceptsNavigationThreshold
-      ? reachedNavigationProgress || reachedNavigationRemaining
-      : reachedProgress && reachedRemaining;
+  const likelyVideoEnd = source !== "seeked" && reachedProgress && reachedRemaining;
   if (!likelyVideoEnd) {
     videoEndFallbackState.matchedAt = 0;
     return;
   }
   if (context.hasRecentUserAction?.()) {
     videoEndFallbackState.matchedAt = 0;
-    return;
-  }
-  if (acceptsNavigationThreshold) {
-    context.handleVideoEnded?.();
     return;
   }
   const now = Date.now();
@@ -320,6 +305,7 @@ export function maybeSendVideoProgress(rawPercent, { force = false } = {}) {
 }
 
 export function handleVideoProgressUpdate(context = {}, options = {}) {
+  if (state.watchNavigationPending) return;
   const video = state.videoElement;
   if (!video) {
     return;
@@ -337,24 +323,6 @@ export function handleVideoProgressUpdate(context = {}, options = {}) {
   const source =
     options && typeof options.source === "string" ? options.source : "progress";
   maybeTriggerVideoEndFallback(ratio, context, { source });
-}
-
-export function maybeFinalizeVideoEndedBeforeNavigation(context = {}) {
-  const video = state.videoElement;
-  if (!video) {
-    return;
-  }
-  if (video.ended) {
-    maybeTriggerVideoEndFallback(100, context, { source: "navigation" });
-    return;
-  }
-  const duration = Number(video.duration);
-  const current = Number(video.currentTime);
-  if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(current)) {
-    return;
-  }
-  const ratio = (current / duration) * 100;
-  maybeTriggerVideoEndFallback(ratio, context, { source: "navigation" });
 }
 
 export function resetVideoEndFallbackMatch() {

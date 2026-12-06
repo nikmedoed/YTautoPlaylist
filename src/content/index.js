@@ -16,6 +16,7 @@ import { setupControlInterceptors } from "./core/interceptors.js";
 import "./core/messages.js";
 
 function init() {
+  setupControlInterceptors();
   injectStyles();
   void refreshInlinePlaylistState();
   ensurePlayerControls();
@@ -28,7 +29,6 @@ function init() {
     childList: true,
     subtree: true,
   });
-  setupControlInterceptors();
   window.addEventListener("yt-navigate-start", resetStateForNavigation, true);
   window.addEventListener("yt-navigate-finish", resetStateForNavigation, true);
   window.addEventListener("popstate", resetStateForNavigation);

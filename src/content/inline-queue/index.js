@@ -1,7 +1,6 @@
 // Inline queue feature entrypoint. Coordinates layout, rendering, state refresh, item actions, and navigation behavior.
 import {
   determinePageContext,
-  getCurrentVideoId,
 } from "../core/base.js";
 import {
   ensurePlaybackWatchdog,
@@ -48,7 +47,6 @@ import { clearInlineQueueRemovalState } from "./pendingRemovals.js";
 
 const inlineQueueRenderer = createInlineQueueRenderer({
   determinePageContext,
-  getCurrentVideoId,
   handleInlineQueueHandlePointerDown,
   hideInlineMoveMenu,
   resetInlineQueueDragState,

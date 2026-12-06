@@ -11,7 +11,10 @@ export const rootDir = path.resolve(
 
 const chromeTarget = ["chrome114"];
 
-const contentEntry = "src/content/index.js";
+const contentEntries = [
+  { source: "src/content/index.js", target: "content.js" },
+  { source: "src/content/playback/mediaSessionPage.js", target: "media-session.js" },
+];
 
 const scriptEntries = [
   { source: "src/background.js", target: "background.js" },
@@ -29,7 +32,7 @@ export async function buildLocal(options = {}) {
   await mkdir(buildDir, { recursive: true });
   await Promise.all([
     buildModuleScripts(buildDir, options),
-    buildContentScript(buildDir, options),
+    ...contentEntries.map((entry) => buildContentScript(buildDir, entry, options)),
   ]);
 }
 
@@ -66,16 +69,16 @@ async function buildModuleScripts(outDir, options) {
   );
 }
 
-async function buildContentScript(outDir, options) {
+async function buildContentScript(outDir, entry, options) {
   await esbuild.build({
-    entryPoints: [path.join(rootDir, contentEntry)],
+    entryPoints: [path.join(rootDir, entry.source)],
     bundle: true,
     format: "iife",
     target: chromeTarget,
     minify: Boolean(options.minify),
     sourcemap: Boolean(options.sourcemap),
     legalComments: "none",
-    outfile: path.join(outDir, "content.js"),
+    outfile: path.join(outDir, entry.target),
   });
 }
 

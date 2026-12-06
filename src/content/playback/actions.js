@@ -66,7 +66,7 @@ export function requestStartPlayback(context = {}) {
   });
 }
 
-function navigateToVideoId(videoId) {
+export function navigateToVideoId(videoId) {
   const targetId = parseVideoId(videoId);
   if (!targetId) {
     return false;
@@ -138,35 +138,19 @@ export function recoverVideoEnded(videoId, context = {}) {
     return { handled: false, state: presentation };
   }
   const listId = inlinePlaylistState.currentListId || null;
-  if (!listId) {
-    requestStartPlayback(context);
-    return { handled: true };
-  }
-  const inQueue = orderedIds.includes(videoId);
-  if (!inQueue) {
-    requestStartPlayback(context);
-    return { handled: true };
-  }
-  const knownCurrent =
-    typeof inlinePlaylistState.currentVideoId === "string"
-      ? inlinePlaylistState.currentVideoId
-      : null;
-  if (knownCurrent && knownCurrent !== videoId) {
-    return { handled: true };
+  const previousIndex = orderedIds.indexOf(videoId);
+  if (!listId || previousIndex === -1) {
+    return { handled: false };
   }
   const queueEntries = Array.isArray(inlinePlaylistState.queueEntries)
     ? inlinePlaylistState.queueEntries
     : [];
-  const remainingEntries = queueEntries.filter(
+  const freeze = Boolean(inlinePlaylistState.freeze);
+  const remainingEntries = freeze ? queueEntries : queueEntries.filter(
     (entry) => entry && entry.id && entry.id !== videoId
   );
-  const remainingIds = orderedIds.filter((id) => id !== videoId);
-  const previousIndex = orderedIds.indexOf(videoId);
-  const nextIndex =
-    remainingIds.length > 0
-      ? Math.min(previousIndex, remainingIds.length - 1)
-      : null;
-  const nextId = nextIndex !== null ? remainingIds[nextIndex] : null;
+  const nextId = orderedIds[previousIndex + 1] ?? null;
+  const nextIndex = nextId ? previousIndex + Number(freeze) : null;
   const historyLength = Math.max(Number(inlinePlaylistState.historyLength) || 0, 0) + 1;
   const historyEntries = Array.from({ length: historyLength }, (_, index) =>
     index === 0 ? { id: videoId } : { id: null }

@@ -18,7 +18,7 @@ async function defaultCallApi(path, params = {}, method = "GET", body = null, re
   const resp = await fetch(url.toString(), init);
   if (!resp.ok) {
     if ((resp.status === 401 || resp.status === 403) && !retry) {
-      clearToken();
+      await clearToken();
       try {
         await signInUser();
       } catch (e) {

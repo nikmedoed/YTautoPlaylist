@@ -253,6 +253,8 @@
   var state = {
     videoElement: null,
     controlsActive: false,
+    ownsPlaybackQueue: false,
+    watchNavigationPending: false,
     currentVideoId: null,
     lastReportedVideoId: null,
     lastUnavailableVideoId: null
@@ -416,6 +418,7 @@
     return typeof listId === "string" && Boolean(listId);
   }
   function canHandlePlaybackActions() {
+    if (state.watchNavigationPending) return false;
     if (state.controlsActive) {
       return true;
     }
@@ -571,6 +574,7 @@
     return `
   }
   .yta-inline-queue__list {
+    overflow-anchor: none;
     list-style: none;
     margin: 0;
     padding: 0;
@@ -3221,6 +3225,10 @@
     }, timeout);
   }
 
+  // src/content/playback/mediaSessionEvents.js
+  var MEDIA_SESSION_OWNERSHIP = "yta:media-session-ownership";
+  var MEDIA_SESSION_TRACK = "yta:media-session-track";
+
   // src/content/playback/errorMonitoring.js
   var playerErrorObserverState = {
     observer: null,
@@ -3733,27 +3741,17 @@
       return { handled: false, state: presentation2 };
     }
     const listId = inlinePlaylistState.currentListId || null;
-    if (!listId) {
-      requestStartPlayback(context);
-      return { handled: true };
-    }
-    const inQueue = orderedIds.includes(videoId);
-    if (!inQueue) {
-      requestStartPlayback(context);
-      return { handled: true };
-    }
-    const knownCurrent = typeof inlinePlaylistState.currentVideoId === "string" ? inlinePlaylistState.currentVideoId : null;
-    if (knownCurrent && knownCurrent !== videoId) {
-      return { handled: true };
+    const previousIndex = orderedIds.indexOf(videoId);
+    if (!listId || previousIndex === -1) {
+      return { handled: false };
     }
     const queueEntries = Array.isArray(inlinePlaylistState.queueEntries) ? inlinePlaylistState.queueEntries : [];
-    const remainingEntries = queueEntries.filter(
+    const freeze = Boolean(inlinePlaylistState.freeze);
+    const remainingEntries = freeze ? queueEntries : queueEntries.filter(
       (entry) => entry && entry.id && entry.id !== videoId
     );
-    const remainingIds = orderedIds.filter((id) => id !== videoId);
-    const previousIndex = orderedIds.indexOf(videoId);
-    const nextIndex = remainingIds.length > 0 ? Math.min(previousIndex, remainingIds.length - 1) : null;
-    const nextId = nextIndex !== null ? remainingIds[nextIndex] : null;
+    const nextId = orderedIds[previousIndex + 1] ?? null;
+    const nextIndex = nextId ? previousIndex + Number(freeze) : null;
     const historyLength = Math.max(Number(inlinePlaylistState.historyLength) || 0, 0) + 1;
     const historyEntries = Array.from(
       { length: historyLength },
@@ -3816,8 +3814,6 @@
   var PLAYBACK_START_TIMEOUT_MS = 15e3;
   var PLAYBACK_NO_SOURCE_TIMEOUT_MS = 7e3;
   var VIDEO_END_FALLBACK_STABILITY_MS = 450;
-  var VIDEO_END_NAVIGATION_PROGRESS = 97;
-  var VIDEO_END_NAVIGATION_REMAINING_SECONDS = 2.5;
   var END_NEAR_PROGRESS = 99;
   var END_NEAR_REMAINING_SECONDS = 1.25;
   var videoEndState = {
@@ -3999,20 +3995,13 @@
     const normalizedPercent = percent !== null && percent !== void 0 ? clampProgressPercent(percent) : null;
     const reachedProgress = normalizedPercent !== null && normalizedPercent >= END_NEAR_PROGRESS;
     const reachedRemaining = Number.isFinite(remaining) && remaining <= END_NEAR_REMAINING_SECONDS;
-    const reachedNavigationProgress = normalizedPercent !== null && normalizedPercent >= VIDEO_END_NAVIGATION_PROGRESS;
-    const reachedNavigationRemaining = Number.isFinite(remaining) && remaining <= VIDEO_END_NAVIGATION_REMAINING_SECONDS;
-    const acceptsNavigationThreshold = source === "navigation" || source === "seeked";
-    const likelyVideoEnd = acceptsNavigationThreshold ? reachedNavigationProgress || reachedNavigationRemaining : reachedProgress && reachedRemaining;
+    const likelyVideoEnd = source !== "seeked" && reachedProgress && reachedRemaining;
     if (!likelyVideoEnd) {
       videoEndFallbackState.matchedAt = 0;
       return;
     }
     if (context.hasRecentUserAction?.()) {
       videoEndFallbackState.matchedAt = 0;
-      return;
-    }
-    if (acceptsNavigationThreshold) {
-      context.handleVideoEnded?.();
       return;
     }
     const now = Date.now();
@@ -4077,6 +4066,7 @@
     });
   }
   function handleVideoProgressUpdate(context = {}, options = {}) {
+    if (state.watchNavigationPending) return;
     const video = state.videoElement;
     if (!video) {
       return;
@@ -4093,23 +4083,6 @@
     maybeSendVideoProgress(ratio);
     const source = options && typeof options.source === "string" ? options.source : "progress";
     maybeTriggerVideoEndFallback(ratio, context, { source });
-  }
-  function maybeFinalizeVideoEndedBeforeNavigation(context = {}) {
-    const video = state.videoElement;
-    if (!video) {
-      return;
-    }
-    if (video.ended) {
-      maybeTriggerVideoEndFallback(100, context, { source: "navigation" });
-      return;
-    }
-    const duration = Number(video.duration);
-    const current = Number(video.currentTime);
-    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(current)) {
-      return;
-    }
-    const ratio = current / duration * 100;
-    maybeTriggerVideoEndFallback(ratio, context, { source: "navigation" });
   }
   function resetVideoEndFallbackMatch() {
     videoEndFallbackState.matchedAt = 0;
@@ -4145,9 +4118,6 @@
   };
   function ensurePlaybackWatchdog2() {
     ensurePlaybackWatchdog(playbackWatchdogContext);
-  }
-  function maybeFinalizeVideoEndedBeforeNavigation2() {
-    maybeFinalizeVideoEndedBeforeNavigation(playbackProgressContext);
   }
   function handleVideoProgressUpdate2() {
     handleVideoProgressUpdate(playbackProgressContext);
@@ -4195,20 +4165,9 @@
     updateInlineQueueUI();
   }
   function updateMediaSessionHandlers() {
-    if (!("mediaSession" in navigator)) {
-      return;
-    }
-    try {
-      if (canHandlePlaybackActions()) {
-        navigator.mediaSession.setActionHandler("nexttrack", requestNext2);
-        navigator.mediaSession.setActionHandler("previoustrack", requestPrevious2);
-      } else {
-        navigator.mediaSession.setActionHandler("nexttrack", null);
-        navigator.mediaSession.setActionHandler("previoustrack", null);
-      }
-    } catch (err) {
-      console.warn("Failed to update media session handlers", err);
-    }
+    window.dispatchEvent(
+      new CustomEvent(MEDIA_SESSION_OWNERSHIP, { detail: state.controlsActive })
+    );
   }
   function requestNext2() {
     requestNext(playbackActionContext);
@@ -4223,14 +4182,17 @@
     requestStartPlayback(playbackActionContext);
   }
   function handleVideoStarted() {
+    if (state.watchNavigationPending) return;
     ensureUserActionListeners();
     hidePlaybackNotification(true);
     const videoId = parseVideoId(window.location.href);
     if (!videoId) return;
-    resetVideoEndState(videoId);
+    if (state.currentVideoId !== videoId) {
+      resetVideoEndState(videoId);
+      resetProgressTracker(videoId);
+    }
     state.currentVideoId = videoId;
     state.lastUnavailableVideoId = null;
-    resetProgressTracker(videoId);
     if (state.videoElement && !state.videoElement.paused) {
       markPlaybackStarted();
     }
@@ -4238,14 +4200,22 @@
     handleVideoProgressUpdate2();
     if (state.lastReportedVideoId === videoId) return;
     state.lastReportedVideoId = videoId;
+    const video = state.videoElement;
     sendMessage("player:videoStarted", { videoId }).then((resp) => {
+      if (state.videoElement !== video || state.watchNavigationPending || state.currentVideoId !== videoId || parseVideoId(window.location.href) !== videoId) return;
       if (resp && typeof resp === "object") {
         const presentation = resp.state && typeof resp.state === "object" ? resp.state : null;
         if (presentation) {
           updateInlinePlaylistState(presentation);
         }
       }
-      setControlsActive(Boolean(resp?.controlled));
+      if (typeof resp?.controlled === "boolean") {
+        state.ownsPlaybackQueue = resp.controlled || resp.ownsQueue === true;
+        setControlsActive(resp.controlled);
+        updateInlineQueueUI();
+      } else {
+        state.lastReportedVideoId = null;
+      }
       maybeShowQueueEndAnnouncement(videoId);
     });
   }
@@ -4273,19 +4243,27 @@
   }
   function handleVideoEnded() {
     const videoId = getCurrentVideoId();
-    if (!videoId) return;
+    const video = state.videoElement;
+    const isSamePlayback = () => video === state.videoElement && !state.watchNavigationPending && parseVideoId(window.location.href) === videoId;
+    if (!videoId || !isSamePlayback()) return;
     if (!hasPlaybackStarted()) return;
     if (!beginVideoEndHandling(videoId)) {
       return;
     }
-    maybeSendVideoProgress(100, { force: true });
     sendMessage(
       "player:videoEnded",
       { videoId },
       {
-        onDisconnect: () => recoverVideoEnded(videoId, playbackActionContext)
+        onDisconnect: () => {
+          if (state.controlsActive && isSamePlayback()) {
+            return recoverVideoEnded(videoId, playbackActionContext);
+          }
+          return null;
+        }
       }
     ).then((resp) => {
+      if (!isSamePlayback()) return;
+      if (resp?.nextVideoId) navigateToVideoId(resp.nextVideoId);
       const result = handlePlaybackAdvanceResponse(resp, {
         origin: "auto",
         sourceVideoId: videoId
@@ -4294,6 +4272,7 @@
         setControlsActive(shouldKeepControlsAfterAdvanceFailure(videoId));
       }
     });
+    maybeSendVideoProgress(100, { force: true });
   }
   function detachVideoListeners() {
     if (!state.videoElement) return;
@@ -4326,6 +4305,7 @@
     handleVideoStarted();
   }
   function scanForVideo() {
+    if (state.watchNavigationPending) return false;
     ensurePlayerErrorMonitoring(playerErrorContext);
     const video = document.querySelector("video.html5-main-video") || document.querySelector("#movie_player video") || document.querySelector("video");
     if (video) {
@@ -5350,9 +5330,6 @@
   function getInlineQueuePendingScrollTop() {
     return inlineQueuePendingScrollTop;
   }
-  function setInlineQueuePendingScrollTop(scrollTop) {
-    inlineQueuePendingScrollTop = typeof scrollTop === "number" && Number.isFinite(scrollTop) ? scrollTop : null;
-  }
   function scrollElementBy(element, delta) {
     if (!element || typeof element.scrollTop !== "number") {
       return false;
@@ -5809,16 +5786,14 @@
       event2.preventDefault();
       event2.stopPropagation();
     }
-    autoScrollInlineQueueToCurrentItem(inlinePlaylistState.currentVideoId || null);
+    autoScrollInlineQueueToCurrentItem(parseVideoId(window.location.href));
   }
   function handleInlineQueueProgressKeyDown(event2) {
     if (!event2) {
       return;
     }
     if (event2.key === "Enter" || event2.key === " ") {
-      event2.preventDefault();
-      event2.stopPropagation();
-      autoScrollInlineQueueToCurrentItem(inlinePlaylistState.currentVideoId || null);
+      handleInlineQueueProgressClick(event2);
     }
   }
   function resetInlineQueueUIRefs() {
@@ -5949,14 +5924,18 @@
     if (placement === "stack") {
       const below = document.getElementById("below");
       if (below instanceof HTMLElement && below.parentElement) {
-        below.insertAdjacentElement("beforebegin", container);
+        if (below.previousElementSibling !== container) {
+          below.insertAdjacentElement("beforebegin", container);
+        }
         mounted = true;
       } else {
         const player = document.querySelector(
           "ytd-watch-flexy #player, ytd-watch-flexy ytd-player"
         );
         if (player instanceof HTMLElement && player.parentElement) {
-          player.insertAdjacentElement("afterend", container);
+          if (player.nextElementSibling !== container) {
+            player.insertAdjacentElement("afterend", container);
+          }
           mounted = true;
         }
       }
@@ -5981,29 +5960,31 @@
       const byId = inlineQueueUI.list.querySelector(
         `.video-item[data-video-id='${CSS.escape(targetVideoId)}']`
       );
-      if (byId instanceof HTMLElement) {
-        return byId;
-      }
+      return byId instanceof HTMLElement ? byId : null;
     }
     return inlineQueueUI.list.querySelector(
       ".yta-inline-queue__item[data-current='1'] .video-item"
     ) || inlineQueueUI.list.querySelector(".video-item.active");
   }
   function scrollInlineQueueToCurrentItem(targetVideoId = null) {
-    if (!inlineQueueUI.list) {
+    const list = inlineQueueUI.list;
+    if (!list?.isConnected || list.clientHeight <= 0) {
       return false;
     }
     const currentItem = getInlineQueueCurrentItem(targetVideoId);
     if (!currentItem) {
       return false;
     }
-    const list = inlineQueueUI.list;
     const listRect = list.getBoundingClientRect();
     const itemRect = currentItem.getBoundingClientRect();
-    const delta = itemRect.top - listRect.top;
+    if (itemRect.height <= 0) return false;
+    const delta = itemRect.top - listRect.top - list.clientTop;
+    const maxScrollTop = Math.max(0, list.scrollHeight - list.clientHeight);
+    const targetScrollTop = Math.min(maxScrollTop, Math.max(0, list.scrollTop + delta));
     if (Math.abs(delta) > INLINE_QUEUE_SCROLL_EPSILON2) {
       scrollElementBy(list, delta);
     }
+    if (Math.abs(list.scrollTop - targetScrollTop) > INLINE_QUEUE_SCROLL_EPSILON2) return false;
     if (typeof currentItem.focus === "function") {
       try {
         currentItem.focus({ preventScroll: true });
@@ -6011,7 +5992,7 @@
         currentItem.focus();
       }
     }
-    return true;
+    return document.activeElement === currentItem;
   }
   function autoScrollInlineQueueToCurrentItem(targetVideoId = null) {
     return scrollInlineQueueToCurrentItem(targetVideoId);
@@ -6301,6 +6282,8 @@
 
   // src/content/inline-queue/renderer.js
   var inlineQueueCountFormatter = new Intl.NumberFormat("ru-RU");
+  var AUTO_SCROLL_DELAY_MS = 250;
+  var AUTO_SCROLL_MAX_ATTEMPTS = 8;
   function resolveInlineQueueCurrentEntry({
     entries,
     currentIndex,
@@ -6390,11 +6373,40 @@
     });
   }
   function createInlineQueueRenderer(options = {}) {
-    let lastAutoScrollVideoId = null;
-    let lastAutoScrollListId = null;
+    let autoScrollTarget = null;
+    let autoScrollTimer = null;
     function resetAutoScrollState() {
-      lastAutoScrollVideoId = null;
-      lastAutoScrollListId = null;
+      if (autoScrollTimer !== null) window.clearTimeout(autoScrollTimer);
+      autoScrollTimer = null;
+      autoScrollTarget = null;
+    }
+    function scheduleCurrentItemScroll({ list, container }) {
+      const videoId = parseVideoId(window.location.href);
+      const listId = inlinePlaylistState.currentListId;
+      if (state.watchNavigationPending || !inlinePlaylistState.videoIds.has(videoId)) {
+        resetAutoScrollState();
+        return;
+      }
+      const parent = container.parentElement;
+      const placement = container.dataset.placement;
+      if (autoScrollTarget?.videoId === videoId && autoScrollTarget.listId === listId && autoScrollTarget.list === list && autoScrollTarget.parent === parent && autoScrollTarget.placement === placement) return;
+      resetAutoScrollState();
+      autoScrollTarget = { videoId, listId, list, parent, placement };
+      let attempts = 0;
+      function scrollWhenReady() {
+        autoScrollTimer = null;
+        if (state.watchNavigationPending || parseVideoId(window.location.href) !== videoId || inlinePlaylistState.currentListId !== listId || inlineQueueUI.list !== list || !inlinePlaylistState.videoIds.has(videoId)) {
+          resetAutoScrollState();
+          return;
+        }
+        if (!isInlineQueueRenderLocked(listId) && autoScrollInlineQueueToCurrentItem(videoId)) return;
+        if (++attempts < AUTO_SCROLL_MAX_ATTEMPTS) {
+          autoScrollTimer = window.setTimeout(scrollWhenReady, AUTO_SCROLL_DELAY_MS);
+        } else {
+          resetAutoScrollState();
+        }
+      }
+      autoScrollTimer = window.setTimeout(scrollWhenReady, AUTO_SCROLL_DELAY_MS);
     }
     function hideSoft() {
       hideInlineQueueSoft();
@@ -6405,18 +6417,15 @@
         return;
       }
       const context = typeof options.determinePageContext === "function" ? options.determinePageContext() : "other";
-      const controlsActive = Boolean(state && state.controlsActive);
-      if (context !== "watch" || !controlsActive) {
+      if (context !== "watch" || !state.controlsActive && !state.ownsPlaybackQueue) {
         hideSoft();
         return;
       }
-      if (typeof options.getCurrentVideoId === "function" && inlinePlaylistState.currentVideoId) {
-        const pageVideoId = options.getCurrentVideoId();
-        if (pageVideoId && inlinePlaylistState.currentVideoId !== pageVideoId && !inlinePlaylistState.videoIds.has(pageVideoId)) {
-          hideSoft();
-          return;
-        }
-      }
+      const previousList = inlineQueueUI.list;
+      const previousScrollTop = previousList?.scrollTop ?? 0;
+      const activeElement = document.activeElement;
+      const focusedVideoId = activeElement?.matches(".video-item") && previousList?.contains(activeElement) ? activeElement.dataset.videoId : null;
+      if (previousList && !previousList.isConnected) resetAutoScrollState();
       const ui = ensureInlineQueueElements();
       if (!ui) {
         scheduleInlineQueueRenderRetry();
@@ -6437,25 +6446,19 @@
       ui.container.dataset.visible = "1";
       ui.container.dataset.listId = inlinePlaylistState.currentListId || "";
       updateHeader(ui, entries, currentIndex, currentVideoId, currentEntry);
-      const previousScrollTop = ui.list && typeof ui.list.scrollTop === "number" ? ui.list.scrollTop : 0;
       const pendingScrollTop = getInlineQueuePendingScrollTop();
       const desiredScrollTop = pendingScrollTop !== null ? pendingScrollTop : previousScrollTop;
       ui.list.textContent = "";
       renderItems(ui, entries, currentEntry?.id || null, options);
       restoreInlineQueueScroll(ui.list, desiredScrollTop);
       applyInlineQueuePendingFocus();
-      ui.container.dataset.empty = entries.length > 0 ? "0" : "1";
-      const targetId = currentEntry?.id || null;
-      const shouldAutoScroll = Boolean(targetId) && (lastAutoScrollVideoId !== targetId || lastAutoScrollListId !== (inlinePlaylistState.currentListId || null));
-      if (shouldAutoScroll) {
-        window.requestAnimationFrame(() => {
-          if (autoScrollInlineQueueToCurrentItem(targetId) && inlineQueueUI.list) {
-            lastAutoScrollVideoId = targetId;
-            lastAutoScrollListId = inlinePlaylistState.currentListId || null;
-            setInlineQueuePendingScrollTop(inlineQueueUI.list.scrollTop);
-          }
-        });
+      if (focusedVideoId && document.activeElement === document.body) {
+        ui.list.querySelector(
+          `.video-item[data-video-id='${CSS.escape(focusedVideoId)}']`
+        )?.focus({ preventScroll: true });
       }
+      ui.container.dataset.empty = entries.length > 0 ? "0" : "1";
+      scheduleCurrentItemScroll(ui);
     }
     return {
       hideInlineQueueSoft: hideSoft,
@@ -6467,7 +6470,6 @@
   // src/content/inline-queue/index.js
   var inlineQueueRenderer = createInlineQueueRenderer({
     determinePageContext,
-    getCurrentVideoId,
     handleInlineQueueHandlePointerDown,
     hideInlineMoveMenu,
     resetInlineQueueDragState
@@ -7483,15 +7485,22 @@
         });
       }
       const needsScan = shouldScanVideo || !state.videoElement || state.videoElement && !document.contains(state.videoElement);
-      scheduleUiUpdate({ scan: needsScan });
+      if (!state.watchNavigationPending && inlineQueueUI.container && !inlineQueueUI.container.isConnected) {
+        scheduleInlineQueueRenderRetry();
+      }
+      if (needsScan && document.hidden) {
+        scanForVideo();
+      }
+      scheduleUiUpdate({ scan: needsScan && !document.hidden });
     });
   });
   function resetStateForNavigation(event2 = null) {
     const eventType = typeof event2?.type === "string" ? event2.type : "";
     const isNavigateStart = eventType === "yt-navigate-start";
     ytaDiagMeasure("navigation.resetStateForNavigation", () => {
-      maybeFinalizeVideoEndedBeforeNavigation2();
       if (isNavigateStart) {
+        state.watchNavigationPending = true;
+        stopPlaybackWatchdog();
         cancelScheduledUiUpdate();
         cancelPageCollection("navigation start");
         return;
@@ -7505,6 +7514,7 @@
       cancelPageCollection("navigation");
       detachVideoListeners();
       state.controlsActive = false;
+      state.watchNavigationPending = false;
       state.currentVideoId = parseVideoId(window.location.href) || null;
       state.lastReportedVideoId = null;
       state.lastUnavailableVideoId = null;
@@ -7514,10 +7524,9 @@
       updateMediaSessionHandlers();
       updatePlayerControlsUI();
       updatePageActions();
-      try {
+      if (!state.currentVideoId) {
+        state.ownsPlaybackQueue = false;
         teardownInlineQueue();
-      } catch (err) {
-        console.warn("Failed to reset inline queue UI", err);
       }
       void refreshInlinePlaylistState();
       setTimeout(() => {
@@ -7531,6 +7540,17 @@
 
   // src/content/core/interceptors.js
   function setupControlInterceptors() {
+    window.addEventListener(MEDIA_SESSION_TRACK, (event2) => {
+      const videoId = getCurrentVideoId();
+      if (!state.controlsActive || !videoId || videoId !== parseVideoId(window.location.href)) return;
+      if (event2.detail === "nexttrack") {
+        event2.preventDefault();
+        requestNext2();
+      } else if (event2.detail === "previoustrack") {
+        event2.preventDefault();
+        requestPrevious2();
+      }
+    });
     document.addEventListener(
       "click",
       (event2) => {
@@ -7792,6 +7812,7 @@
 
   // src/content/index.js
   function init() {
+    setupControlInterceptors();
     injectStyles();
     void refreshInlinePlaylistState();
     ensurePlayerControls2();
@@ -7804,7 +7825,6 @@
       childList: true,
       subtree: true
     });
-    setupControlInterceptors();
     window.addEventListener("yt-navigate-start", resetStateForNavigation, true);
     window.addEventListener("yt-navigate-finish", resetStateForNavigation, true);
     window.addEventListener("popstate", resetStateForNavigation);

@@ -744,10 +744,12 @@ function buildSyncSnapshot(stateInput, { updatedAt, deviceId, maxTotalBytes = Nu
 function normalizeListForSync(list) {
   return deepClone(list);
 }
-function findVideoInLists(lists, videoId) {
+function findVideoInLists(lists, videoId, preferredListId) {
   if (!videoId || !lists || typeof lists !== "object") {
     return null;
   }
+  const preferredIndex = lists[preferredListId]?.queue.findIndex((entry) => entry.id === videoId);
+  if (preferredIndex >= 0) return { listId: preferredListId, index: preferredIndex };
   for (const [listId, list] of Object.entries(lists)) {
     const queue = Array.isArray(list?.queue) ? list.queue : [];
     const index = queue.findIndex((entry) => entry?.id === videoId);
@@ -982,7 +984,7 @@ function mergeVideoProgress(primary = {}, secondary = {}) {
   return merged;
 }
 function mergeSyncStatesConservatively(localInput, remoteInput) {
-  const local = buildSyncState(localInput);
+  const local = sanitizeState(localInput);
   const remote = buildSyncState(remoteInput);
   const history = mergeDatedEntries(remote.history, local.history, "watchedAt");
   const deletedHistory = mergeDatedEntries(
@@ -1009,11 +1011,14 @@ function mergeSyncStatesConservatively(localInput, remoteInput) {
     history,
     videoProgress
   });
-  return buildSyncState({
+  const current = findVideoInLists(lists, local.currentVideoId, local.currentListId);
+  if (current) lists[current.listId].currentIndex = current.index;
+  return sanitizeState({
     lists,
     listOrder: mergeListOrder(remote.listOrder, local.listOrder, lists),
-    currentListId: local.currentListId,
-    currentVideoId: local.currentVideoId,
+    currentListId: current?.listId ?? local.currentListId,
+    currentVideoId: current ? local.currentVideoId : null,
+    currentTabId: local.currentTabId,
     history,
     deletedHistory,
     deletedLists,
@@ -1036,21 +1041,28 @@ function mergeRemoteSyncState(localInput, remoteInput, { replace = false } = {})
   if (local.currentListId && merged.lists[local.currentListId]) {
     merged.currentListId = local.currentListId;
   }
-  const locatedCurrent = findVideoInLists(merged.lists, local.currentVideoId);
+  const locatedCurrent = findVideoInLists(
+    merged.lists,
+    local.currentVideoId,
+    local.currentListId
+  );
   if (locatedCurrent) {
     merged.currentListId = locatedCurrent.listId;
     merged.currentVideoId = local.currentVideoId;
     merged.lists[locatedCurrent.listId].currentIndex = locatedCurrent.index;
-  } else {
+  } else if (local.currentTabId === null) {
     const locatedRemoteCurrent = findVideoInLists(
       merged.lists,
-      remote.currentVideoId
+      remote.currentVideoId,
+      remote.currentListId
     );
     if (locatedRemoteCurrent) {
       merged.currentListId = locatedRemoteCurrent.listId;
       merged.currentVideoId = remote.currentVideoId;
       merged.lists[locatedRemoteCurrent.listId].currentIndex = locatedRemoteCurrent.index;
     }
+  } else {
+    merged.currentVideoId = null;
   }
   if (!merged.lists[merged.currentListId]) {
     merged.currentListId = DEFAULT_LIST_ID;
@@ -1651,14 +1663,16 @@ if (typeof chrome !== "undefined") {
   chrome.storage.local.set({ authStatus: false });
 }
 var currentToken = null;
-function clearToken() {
-  if (typeof chrome !== "undefined" && currentToken) {
-    chrome.identity.removeCachedAuthToken({ token: currentToken }, () => {
-    });
-  }
+async function clearToken() {
+  const token = currentToken;
   currentToken = null;
   if (typeof chrome !== "undefined") {
     chrome.storage.local.set({ authStatus: false });
+    if (token) {
+      await new Promise((resolve) => {
+        chrome.identity.removeCachedAuthToken({ token }, resolve);
+      });
+    }
   }
 }
 function signInUser() {
@@ -1734,9 +1748,14 @@ async function driveFetch(url, init = {}, { interactive = false, shouldContinue 
   }
   const headers = { ...init.headers || {}, Authorization: `Bearer ${token}` };
   let response = await fetch(url, { ...init, headers });
-  if ((response.status === 401 || response.status === 403) && interactive) {
-    clearToken();
-    const refreshed = await signInUser();
+  if (response.status === 401) {
+    await clearToken();
+    const refreshed = await getToken({ interactive });
+    if (typeof shouldContinue === "function" && !shouldContinue()) {
+      const error = new Error("Playlist sync superseded by newer local changes");
+      error.code = "SYNC_SUPERSEDED";
+      throw error;
+    }
     response = await fetch(url, {
       ...init,
       headers: { ...headers, Authorization: `Bearer ${refreshed}` }
@@ -3007,51 +3026,62 @@ async function removeVideos(videoIds, { listId = null } = {}) {
     return state;
   });
 }
-async function markVideoWatched(videoId, { listId = null } = {}) {
-  if (!videoId) return getState();
-  return withState((state) => {
-    const located = findVideo(state, videoId, { preferListId: listId });
+async function recordWatchedVideo(videoId, listId, playbackTabId) {
+  let finished = false;
+  const state = await withState((state2) => {
+    if (playbackTabId !== void 0 && state2.currentTabId !== playbackTabId && (state2.currentTabId !== null || state2.currentVideoId !== videoId)) return state2;
+    const located = findVideo(state2, videoId, {
+      preferListId: playbackTabId === void 0 ? listId : state2.currentListId
+    });
     if (!located) {
-      return state;
+      return state2;
     }
     const { list, index } = located;
     if (index < 0) {
-      return state;
+      return state2;
     }
     const entry = list.queue[index];
     const watchedAt = Date.now();
     if (list.id === DEFAULT_LIST_ID && entry?.id) {
-      rememberAutoCollectSeenIds(state, [entry.id]);
+      rememberAutoCollectSeenIds(state2, [entry.id]);
     }
-    appendHistory(state, entry, list.id, { watchedAt });
-    applyVideoProgress(state, videoId, 100, { timestamp: watchedAt });
+    appendHistory(state2, entry, list.id, { watchedAt });
+    applyVideoProgress(state2, videoId, 100, { timestamp: watchedAt });
     const shouldRemove = list.id === DEFAULT_LIST_ID || !list.freeze;
+    const isCurrent = playbackTabId !== void 0 || state2.currentListId === list.id && state2.currentVideoId === videoId;
+    const nextEntry = list.queue[index + 1];
     let listChanged = false;
     if (shouldRemove) {
-      appendQueueRemoval(state, entry, list.id, { removedAt: watchedAt });
+      appendQueueRemoval(state2, entry, list.id, { removedAt: watchedAt });
       list.queue.splice(index, 1);
       adjustIndexAfterRemoval(list, index);
       listChanged = true;
-    } else if (list.currentIndex === index && list.queue.length > 1) {
-      list.currentIndex = (index + 1) % list.queue.length;
     }
-    if (state.currentListId === list.id && state.currentVideoId === videoId) {
-      if (list.queue.length && list.currentIndex !== null) {
-        state.currentVideoId = list.queue[list.currentIndex]?.id || null;
-      } else {
-        state.currentVideoId = null;
-      }
+    if (isCurrent) {
+      state2.currentListId = list.id;
+      state2.currentVideoId = nextEntry?.id ?? null;
+      if (nextEntry) list.currentIndex = shouldRemove ? index : index + 1;
     }
     if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
+      ensureDefaultRefreshFlag(state2);
     } else if (!list.queue.length) {
-      markListEmpty(state, list);
+      markListEmpty(state2, list);
     }
     if (listChanged) {
       bumpListRevision(list);
     }
-    return state;
+    finished = true;
+    return state2;
   });
+  return { state, finished };
+}
+async function markVideoWatched(videoId, { listId = null } = {}) {
+  if (!videoId) return getState();
+  const { state } = await recordWatchedVideo(videoId, listId);
+  return state;
+}
+async function finishPlaybackVideo(videoId, tabId) {
+  return recordWatchedVideo(videoId, null, tabId);
 }
 function postponeVideoInState(state, videoId, listId = null) {
   const located = findVideo(state, videoId, { preferListId: listId });
@@ -3600,7 +3630,7 @@ async function defaultCallApi(path, params = {}, method = "GET", body = null, re
   const resp = await fetch(url.toString(), init);
   if (!resp.ok) {
     if ((resp.status === 401 || resp.status === 403) && !retry) {
-      clearToken();
+      await clearToken();
       try {
         await signInUser();
       } catch (e) {
@@ -5691,23 +5721,47 @@ async function playVideo(videoId, options = {}) {
   await notifyState();
   return workingState ? workingState : await getState();
 }
-async function advanceToNext(options = {}) {
+var pendingAdvances = /* @__PURE__ */ new Map();
+function advanceToNext(options = {}) {
+  const key = `${options.fromVideoEnd ? "end" : "next"}:${options.tabId ?? ""}:${options.videoId ?? ""}`;
+  const existing = pendingAdvances.get(key);
+  if (existing) return existing;
+  const work = options.fromVideoEnd ? advanceAfterVideoEnd(options) : advanceVideo(options);
+  const advance = work.finally(() => pendingAdvances.delete(key));
+  pendingAdvances.set(key, advance);
+  return advance;
+}
+async function advanceAfterVideoEnd({ tabId, videoId }) {
+  const tab = await ensureTab(tabId);
+  if (!tab || parseVideoId(tab.pendingUrl || tab.url) !== videoId) {
+    return { handled: false, reason: "STALE_VIDEO_END" };
+  }
+  const { state, finished } = await finishPlaybackVideo(videoId, tabId);
+  if (!finished) return { handled: false, reason: "STALE_VIDEO_END" };
+  void notifyState();
+  dispatchNotifications().catch((err) => console.warn("Failed to dispatch notifications", err));
+  const nextVideoId = state.currentVideoId;
+  if (nextVideoId) {
+    ensureDefaultQueueFilled().catch((err) => {
+      console.error("Auto collection after advancing failed", err);
+    });
+  }
+  return { handled: Boolean(nextVideoId), nextVideoId, state: buildPresentationState(state) };
+}
+async function advanceVideo(options) {
   const before = await getState();
   const requestedId = options.videoId || null;
   const currentId = before.currentVideoId || null;
   let targetId = currentId || requestedId;
   let listId = before.currentListId || null;
-  const senderTabMatchesCurrent = typeof options.tabId === "number" && Number.isInteger(options.tabId) && options.tabId === before.currentTabId;
   if (requestedId && requestedId !== currentId) {
     const requestedLocation = findVideoLocation(before, requestedId);
     if (!requestedLocation) {
-      if (!currentId || !senderTabMatchesCurrent) {
-        return {
-          handled: false,
-          reason: "VIDEO_MISMATCH",
-          state: await getPresentationState()
-        };
-      }
+      return {
+        handled: false,
+        reason: "VIDEO_MISMATCH",
+        state: await getPresentationState()
+      };
     } else {
       await setCurrentVideo(requestedId, requestedLocation.listId);
       targetId = requestedId;
@@ -5729,22 +5783,26 @@ async function advanceToNext(options = {}) {
   if (!listId) {
     listId = currentLocation.listId;
   }
-  await markVideoWatched(targetId, { listId });
-  await notifyState();
+  const after = await markVideoWatched(targetId, { listId });
+  const nextId = after.currentVideoId;
+  const hasNext = Boolean(nextId && nextId !== targetId);
+  if (hasNext) {
+    await playVideo(nextId, {
+      tabId: options.tabId ?? before.currentTabId,
+      stateHint: after,
+      ensureCurrent: false
+    });
+  } else {
+    await notifyState(after);
+  }
   await dispatchNotifications();
-  const afterPresentation = await getPresentationState();
-  if (!afterPresentation.currentVideoId || afterPresentation.currentVideoId === targetId) {
-    return { handled: false, state: afterPresentation };
+  if (!hasNext) {
+    return { handled: false, state: buildPresentationState(after) };
   }
   ensureDefaultQueueFilled().catch((err) => {
     console.error("Auto collection after advancing failed", err);
   });
-  await playVideo(afterPresentation.currentVideoId, {
-    tabId: options.tabId || before.currentTabId,
-    ensureCurrent: false
-  });
-  const finalPresentation = await getPresentationState();
-  return { handled: true, state: finalPresentation };
+  return { handled: true, state: await getPresentationState() };
 }
 async function playFromHistory(options = {}) {
   const initialState = await getState();
@@ -5904,10 +5962,10 @@ var playbackHandlers = {
       if (isCurrentTab && state.currentListId && state.currentVideoId) {
         await suspendPlayback();
         const presentation3 = await notifyState();
-        return { controlled: false, state: presentation3 };
+        return { controlled: false, ownsQueue: true, state: presentation3 };
       }
       const presentation2 = await getPresentationState();
-      return { controlled: false, state: presentation2 };
+      return { controlled: false, ownsQueue: isCurrentTab, state: presentation2 };
     }
     const currentListId = state.currentListId;
     const lists = state.lists || {};
@@ -5929,7 +5987,7 @@ var playbackHandlers = {
     } else {
       presentation = await getPresentationState();
     }
-    return { controlled: false, state: presentation };
+    return { controlled: false, ownsQueue: isCurrentTab, state: presentation };
   },
   async "player:progress"(message) {
     const videoId = parseVideoId(message.videoId);
@@ -5953,7 +6011,14 @@ var playbackHandlers = {
       return rejectInvalidVideo();
     }
     const tabId = sender?.tab?.id;
-    let state = await getState();
+    const state = await getState();
+    if (state.currentVideoId !== videoId && state.currentTabId !== tabId) {
+      return {
+        handled: false,
+        reason: "STALE_VIDEO_END",
+        state: await getPresentationState()
+      };
+    }
     const hasSenderTabId = typeof tabId === "number" && Number.isInteger(tabId);
     const hasCurrentTabId = typeof state?.currentTabId === "number" && Number.isInteger(state.currentTabId);
     if (hasSenderTabId && hasCurrentTabId && state.currentTabId !== tabId) {
@@ -5962,8 +6027,7 @@ var playbackHandlers = {
         await clearCurrentTab(state.currentTabId);
         await setCurrentTab(tabId);
         await notifyState();
-        state = await getState();
-      } else if (activeStatus.playing) {
+      } else {
         return {
           handled: false,
           reason: "OTHER_TAB_OWNS_PLAYBACK",
@@ -5973,7 +6037,8 @@ var playbackHandlers = {
     }
     return advanceToNext({
       tabId,
-      videoId
+      videoId,
+      fromVideoEnd: true
     });
   },
   async "player:videoUnavailable"(message, sender) {

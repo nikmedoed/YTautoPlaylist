@@ -130,10 +130,17 @@ export async function removeVideos(videoIds, { listId = null } = {}) {
   });
 }
 
-export async function markVideoWatched(videoId, { listId = null } = {}) {
-  if (!videoId) return getState();
-  return withState((state) => {
-    const located = findVideo(state, videoId, { preferListId: listId });
+async function recordWatchedVideo(videoId, listId, playbackTabId) {
+  let finished = false;
+  const state = await withState((state) => {
+    if (
+      playbackTabId !== undefined &&
+      state.currentTabId !== playbackTabId &&
+      (state.currentTabId !== null || state.currentVideoId !== videoId)
+    ) return state;
+    const located = findVideo(state, videoId, {
+      preferListId: playbackTabId === undefined ? listId : state.currentListId,
+    });
     if (!located) {
       return state;
     }
@@ -149,21 +156,20 @@ export async function markVideoWatched(videoId, { listId = null } = {}) {
     appendHistory(state, entry, list.id, { watchedAt });
     applyVideoProgress(state, videoId, 100, { timestamp: watchedAt });
     const shouldRemove = list.id === DEFAULT_LIST_ID || !list.freeze;
+    const isCurrent = playbackTabId !== undefined ||
+      (state.currentListId === list.id && state.currentVideoId === videoId);
+    const nextEntry = list.queue[index + 1];
     let listChanged = false;
     if (shouldRemove) {
       appendQueueRemoval(state, entry, list.id, { removedAt: watchedAt });
       list.queue.splice(index, 1);
       adjustIndexAfterRemoval(list, index);
       listChanged = true;
-    } else if (list.currentIndex === index && list.queue.length > 1) {
-      list.currentIndex = (index + 1) % list.queue.length;
     }
-    if (state.currentListId === list.id && state.currentVideoId === videoId) {
-      if (list.queue.length && list.currentIndex !== null) {
-        state.currentVideoId = list.queue[list.currentIndex]?.id || null;
-      } else {
-        state.currentVideoId = null;
-      }
+    if (isCurrent) {
+      state.currentListId = list.id;
+      state.currentVideoId = nextEntry?.id ?? null;
+      if (nextEntry) list.currentIndex = shouldRemove ? index : index + 1;
     }
     if (list.id === DEFAULT_LIST_ID) {
       ensureDefaultRefreshFlag(state);
@@ -173,8 +179,20 @@ export async function markVideoWatched(videoId, { listId = null } = {}) {
     if (listChanged) {
       bumpListRevision(list);
     }
+    finished = true;
     return state;
   });
+  return { state, finished };
+}
+
+export async function markVideoWatched(videoId, { listId = null } = {}) {
+  if (!videoId) return getState();
+  const { state } = await recordWatchedVideo(videoId, listId);
+  return state;
+}
+
+export async function finishPlaybackVideo(videoId, tabId) {
+  return recordWatchedVideo(videoId, null, tabId);
 }
 
 function postponeVideoInState(state, videoId, listId = null) {

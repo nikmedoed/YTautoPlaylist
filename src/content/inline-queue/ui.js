@@ -1,5 +1,6 @@
 // Inline queue shell builder. Creates the watch-page container, toolbar, and shared handlers for the inline queue.
 import { inlinePlaylistState } from "../core/base.js";
+import { parseVideoId } from "../../utils.js";
 import { openListManager } from "./navigation.js";
 import {
   cancelInlineQueueRenderRetry,
@@ -73,7 +74,7 @@ function handleInlineQueueProgressClick(event) {
     event.preventDefault();
     event.stopPropagation();
   }
-  autoScrollInlineQueueToCurrentItem(inlinePlaylistState.currentVideoId || null);
+  autoScrollInlineQueueToCurrentItem(parseVideoId(window.location.href));
 }
 
 function handleInlineQueueProgressKeyDown(event) {
@@ -81,9 +82,7 @@ function handleInlineQueueProgressKeyDown(event) {
     return;
   }
   if (event.key === "Enter" || event.key === " ") {
-    event.preventDefault();
-    event.stopPropagation();
-    autoScrollInlineQueueToCurrentItem(inlinePlaylistState.currentVideoId || null);
+    handleInlineQueueProgressClick(event);
   }
 }
 
@@ -237,14 +236,18 @@ export function ensureInlineQueueElements() {
   if (placement === "stack") {
     const below = document.getElementById("below");
     if (below instanceof HTMLElement && below.parentElement) {
-      below.insertAdjacentElement("beforebegin", container);
+      if (below.previousElementSibling !== container) {
+        below.insertAdjacentElement("beforebegin", container);
+      }
       mounted = true;
     } else {
       const player = document.querySelector(
         "ytd-watch-flexy #player, ytd-watch-flexy ytd-player"
       );
       if (player instanceof HTMLElement && player.parentElement) {
-        player.insertAdjacentElement("afterend", container);
+        if (player.nextElementSibling !== container) {
+          player.insertAdjacentElement("afterend", container);
+        }
         mounted = true;
       }
     }
@@ -273,9 +276,7 @@ function getInlineQueueCurrentItem(targetVideoId = null) {
     const byId = inlineQueueUI.list.querySelector(
       `.video-item[data-video-id='${CSS.escape(targetVideoId)}']`
     );
-    if (byId instanceof HTMLElement) {
-      return byId;
-    }
+    return byId instanceof HTMLElement ? byId : null;
   }
   return (
     inlineQueueUI.list.querySelector(
@@ -285,20 +286,24 @@ function getInlineQueueCurrentItem(targetVideoId = null) {
 }
 
 function scrollInlineQueueToCurrentItem(targetVideoId = null) {
-  if (!inlineQueueUI.list) {
+  const list = inlineQueueUI.list;
+  if (!list?.isConnected || list.clientHeight <= 0) {
     return false;
   }
   const currentItem = getInlineQueueCurrentItem(targetVideoId);
   if (!currentItem) {
     return false;
   }
-  const list = inlineQueueUI.list;
   const listRect = list.getBoundingClientRect();
   const itemRect = currentItem.getBoundingClientRect();
-  const delta = itemRect.top - listRect.top;
+  if (itemRect.height <= 0) return false;
+  const delta = itemRect.top - listRect.top - list.clientTop;
+  const maxScrollTop = Math.max(0, list.scrollHeight - list.clientHeight);
+  const targetScrollTop = Math.min(maxScrollTop, Math.max(0, list.scrollTop + delta));
   if (Math.abs(delta) > INLINE_QUEUE_SCROLL_EPSILON) {
     scrollElementBy(list, delta);
   }
+  if (Math.abs(list.scrollTop - targetScrollTop) > INLINE_QUEUE_SCROLL_EPSILON) return false;
   if (typeof currentItem.focus === "function") {
     try {
       currentItem.focus({ preventScroll: true });
@@ -306,7 +311,7 @@ function scrollInlineQueueToCurrentItem(targetVideoId = null) {
       currentItem.focus();
     }
   }
-  return true;
+  return document.activeElement === currentItem;
 }
 
 export function autoScrollInlineQueueToCurrentItem(targetVideoId = null) {

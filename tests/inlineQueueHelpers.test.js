@@ -3,6 +3,7 @@ import assert from "assert";
 import { getProgressPercent } from "../src/progress.js";
 import { resolveInlineQueueCurrentEntry } from "../src/content/inline-queue/renderer.js";
 import { requireInlineQueueResponse } from "../src/content/inline-queue/itemActions.js";
+import { autoScrollInlineQueueToCurrentItem, ensureInlineQueueElements, inlineQueueUI } from "../src/content/inline-queue/ui.js";
 import {
   filterPendingInlineQueueRemovals,
   finishInlineQueueRemovals,
@@ -10,6 +11,92 @@ import {
   markInlineQueueRemovalPending,
   releaseInlineQueueRenderLock,
 } from "../src/content/inline-queue/pendingRemovals.js";
+
+{
+  const previousHTMLElement = globalThis.HTMLElement;
+  const previousCSS = globalThis.CSS;
+  const previousDocument = globalThis.document;
+  let focused = false;
+  let acceptsFocus = false;
+  let rowHeight = 0;
+  const row = {
+    getBoundingClientRect: () => ({ top: 180 - list.scrollTop, height: rowHeight }),
+    focus: () => {
+      if (acceptsFocus) {
+        focused = true;
+        globalThis.document.activeElement = row;
+      }
+    },
+  };
+  const list = {
+    isConnected: true,
+    clientHeight: 100,
+    clientTop: 0,
+    scrollHeight: 500,
+    scrollTop: 0,
+    getBoundingClientRect: () => ({ top: 20 }),
+    querySelector: (selector) => selector.includes("'current'") ? row : null,
+  };
+  try {
+    globalThis.HTMLElement = Object;
+    globalThis.CSS = { escape: (value) => value };
+    globalThis.document = { activeElement: null };
+    inlineQueueUI.list = list;
+    assert.equal(autoScrollInlineQueueToCurrentItem("current"), false);
+    assert.equal(focused, false);
+    rowHeight = 40;
+    assert.equal(autoScrollInlineQueueToCurrentItem("missing"), false);
+    assert.equal(autoScrollInlineQueueToCurrentItem("current"), false);
+    acceptsFocus = true;
+    assert.equal(autoScrollInlineQueueToCurrentItem("current"), true);
+    assert.equal(list.scrollTop, 160);
+    assert.equal(focused, true);
+  } finally {
+    inlineQueueUI.list = null;
+    globalThis.HTMLElement = previousHTMLElement;
+    globalThis.CSS = previousCSS;
+    globalThis.document = previousDocument;
+  }
+  console.log("inline queue waits for the exact row to be laid out before scrolling and focusing");
+}
+
+{
+  const previousGlobals = {
+    HTMLElement: globalThis.HTMLElement,
+    document: globalThis.document,
+    window: globalThis.window,
+  };
+  const container = { dataset: {} };
+  let mountCount = 0;
+  const below = {
+    parentElement: {},
+    previousElementSibling: null,
+    insertAdjacentElement(position, element) {
+      assert.equal(position, "beforebegin");
+      this.previousElementSibling = element;
+      mountCount += 1;
+    },
+  };
+  try {
+    globalThis.HTMLElement = Object;
+    globalThis.document = {
+      querySelector: () => null,
+      getElementById: (id) => id === "below" ? below : null,
+    };
+    globalThis.window = {};
+    inlineQueueUI.container = container;
+    ensureInlineQueueElements();
+    ensureInlineQueueElements();
+    assert.equal(mountCount, 1);
+    below.previousElementSibling = null;
+    ensureInlineQueueElements();
+    assert.equal(mountCount, 2);
+  } finally {
+    inlineQueueUI.container = null;
+    Object.assign(globalThis, previousGlobals);
+  }
+  console.log("inline queue keeps its DOM position across updates and remounts after removal");
+}
 
 {
   const progress = {

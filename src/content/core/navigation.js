@@ -15,7 +15,6 @@ import {
 import {
   detachVideoListeners,
   ensurePlayerControls,
-  maybeFinalizeVideoEndedBeforeNavigation,
   scanForVideo,
   updateMediaSessionHandlers,
   updatePlayerControlsUI,
@@ -29,6 +28,8 @@ import {
   refreshInlinePlaylistState,
   teardownInlineQueue,
 } from "../inline-queue/index.js";
+import { scheduleInlineQueueRenderRetry } from "../inline-queue/layout.js";
+import { inlineQueueUI } from "../inline-queue/ui.js";
 
 let pendingUiFrame = null;
 let pendingUiFrameType = null;
@@ -147,7 +148,16 @@ export const observer = new MutationObserver((mutations) => {
       shouldScanVideo ||
       !state.videoElement ||
       (state.videoElement && !document.contains(state.videoElement));
-    scheduleUiUpdate({ scan: needsScan });
+    if (!state.watchNavigationPending && inlineQueueUI.container &&
+        !inlineQueueUI.container.isConnected) {
+      scheduleInlineQueueRenderRetry();
+    }
+    // Animation frames can stop entirely in a background tab. Wire playback
+    // listeners as soon as YouTube replaces the media element.
+    if (needsScan && document.hidden) {
+      scanForVideo();
+    }
+    scheduleUiUpdate({ scan: needsScan && !document.hidden });
   });
 });
 
@@ -156,8 +166,9 @@ export function resetStateForNavigation(event = null) {
   const eventType = typeof event?.type === "string" ? event.type : "";
   const isNavigateStart = eventType === "yt-navigate-start";
   ytaDiagMeasure("navigation.resetStateForNavigation", () => {
-    maybeFinalizeVideoEndedBeforeNavigation();
     if (isNavigateStart) {
+      state.watchNavigationPending = true;
+      stopPlaybackWatchdog();
       // Keep inline queue visible until navigation actually completes.
       cancelScheduledUiUpdate();
       cancelPageCollection("navigation start");
@@ -172,6 +183,7 @@ export function resetStateForNavigation(event = null) {
     cancelPageCollection("navigation");
     detachVideoListeners();
     state.controlsActive = false;
+    state.watchNavigationPending = false;
     state.currentVideoId = parseVideoId(window.location.href) || null;
     state.lastReportedVideoId = null;
     state.lastUnavailableVideoId = null;
@@ -181,10 +193,9 @@ export function resetStateForNavigation(event = null) {
     updateMediaSessionHandlers();
     updatePlayerControlsUI();
     updatePageActions();
-    try {
+    if (!state.currentVideoId) {
+      state.ownsPlaybackQueue = false;
       teardownInlineQueue();
-    } catch (err) {
-      console.warn("Failed to reset inline queue UI", err);
     }
     void refreshInlinePlaylistState();
     setTimeout(() => {

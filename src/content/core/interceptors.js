@@ -1,8 +1,22 @@
 // YouTube navigation interceptor. Contains hooks for SPA navigation events and page-change detection.
-import { canHandlePlaybackActions } from "./base.js";
+import { canHandlePlaybackActions, getCurrentVideoId, state } from "./base.js";
+import { parseVideoId } from "../../utils.js";
 import { requestNext, requestPrevious } from "../playback/controls.js";
+import { MEDIA_SESSION_TRACK } from "../playback/mediaSessionEvents.js";
 
 export function setupControlInterceptors() {
+  window.addEventListener(MEDIA_SESSION_TRACK, (event) => {
+    const videoId = getCurrentVideoId();
+    if (!state.controlsActive || !videoId || videoId !== parseVideoId(window.location.href)) return;
+    if (event.detail === "nexttrack") {
+      event.preventDefault();
+      requestNext();
+    } else if (event.detail === "previoustrack") {
+      event.preventDefault();
+      requestPrevious();
+    }
+  });
+
   document.addEventListener(
     "click",
     (event) => {

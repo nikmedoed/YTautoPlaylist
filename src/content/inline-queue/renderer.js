@@ -1,6 +1,7 @@
 // Inline queue renderer. Converts queue state into row DOM and empty/loading states.
 import { getProgressPercent } from "../../progress.js";
 import { inlinePlaylistState, state } from "../core/base.js";
+import { parseVideoId } from "../../utils.js";
 import { createInlineQueueItem } from "./item.js";
 import {
   cancelInlineQueueRenderRetry,
@@ -10,7 +11,6 @@ import {
   applyInlineQueuePendingFocus,
   getInlineQueuePendingScrollTop,
   restoreInlineQueueScroll,
-  setInlineQueuePendingScrollTop,
 } from "./scrollFocus.js";
 import {
   autoScrollInlineQueueToCurrentItem,
@@ -21,6 +21,8 @@ import {
 import { isInlineQueueRenderLocked } from "./pendingRemovals.js";
 
 const inlineQueueCountFormatter = new Intl.NumberFormat("ru-RU");
+const AUTO_SCROLL_DELAY_MS = 250;
+const AUTO_SCROLL_MAX_ATTEMPTS = 8;
 
 export function resolveInlineQueueCurrentEntry({
   entries,
@@ -125,12 +127,47 @@ function renderItems(ui, entries, currentEntryId, options) {
 // Owns only DOM refresh and scroll memory. Queue normalization stays in
 // state.js so rendering does not reshuffle the same data again.
 export function createInlineQueueRenderer(options = {}) {
-  let lastAutoScrollVideoId = null;
-  let lastAutoScrollListId = null;
+  let autoScrollTarget = null;
+  let autoScrollTimer = null;
 
   function resetAutoScrollState() {
-    lastAutoScrollVideoId = null;
-    lastAutoScrollListId = null;
+    if (autoScrollTimer !== null) window.clearTimeout(autoScrollTimer);
+    autoScrollTimer = null;
+    autoScrollTarget = null;
+  }
+
+  function scheduleCurrentItemScroll({ list, container }) {
+    const videoId = parseVideoId(window.location.href);
+    const listId = inlinePlaylistState.currentListId;
+    if (state.watchNavigationPending || !inlinePlaylistState.videoIds.has(videoId)) {
+      resetAutoScrollState();
+      return;
+    }
+    const parent = container.parentElement;
+    const placement = container.dataset.placement;
+    if (autoScrollTarget?.videoId === videoId && autoScrollTarget.listId === listId &&
+        autoScrollTarget.list === list && autoScrollTarget.parent === parent &&
+        autoScrollTarget.placement === placement) return;
+    resetAutoScrollState();
+    autoScrollTarget = { videoId, listId, list, parent, placement };
+
+    let attempts = 0;
+    function scrollWhenReady() {
+      autoScrollTimer = null;
+      if (state.watchNavigationPending || parseVideoId(window.location.href) !== videoId ||
+          inlinePlaylistState.currentListId !== listId || inlineQueueUI.list !== list ||
+          !inlinePlaylistState.videoIds.has(videoId)) {
+        resetAutoScrollState();
+        return;
+      }
+      if (!isInlineQueueRenderLocked(listId) && autoScrollInlineQueueToCurrentItem(videoId)) return;
+      if (++attempts < AUTO_SCROLL_MAX_ATTEMPTS) {
+        autoScrollTimer = window.setTimeout(scrollWhenReady, AUTO_SCROLL_DELAY_MS);
+      } else {
+        resetAutoScrollState();
+      }
+    }
+    autoScrollTimer = window.setTimeout(scrollWhenReady, AUTO_SCROLL_DELAY_MS);
   }
 
   function hideSoft() {
@@ -147,25 +184,16 @@ export function createInlineQueueRenderer(options = {}) {
       typeof options.determinePageContext === "function"
         ? options.determinePageContext()
         : "other";
-    const controlsActive = Boolean(state && state.controlsActive);
-    if (context !== "watch" || !controlsActive) {
+    if (context !== "watch" || (!state.controlsActive && !state.ownsPlaybackQueue)) {
       hideSoft();
       return;
     }
-    if (
-      typeof options.getCurrentVideoId === "function" &&
-      inlinePlaylistState.currentVideoId
-    ) {
-      const pageVideoId = options.getCurrentVideoId();
-      if (
-        pageVideoId &&
-        inlinePlaylistState.currentVideoId !== pageVideoId &&
-        !inlinePlaylistState.videoIds.has(pageVideoId)
-      ) {
-        hideSoft();
-        return;
-      }
-    }
+    const previousList = inlineQueueUI.list;
+    const previousScrollTop = previousList?.scrollTop ?? 0;
+    const activeElement = document.activeElement;
+    const focusedVideoId = activeElement?.matches(".video-item") &&
+      previousList?.contains(activeElement) ? activeElement.dataset.videoId : null;
+    if (previousList && !previousList.isConnected) resetAutoScrollState();
     const ui = ensureInlineQueueElements();
     if (!ui) {
       scheduleInlineQueueRenderRetry();
@@ -196,8 +224,6 @@ export function createInlineQueueRenderer(options = {}) {
 
     updateHeader(ui, entries, currentIndex, currentVideoId, currentEntry);
 
-    const previousScrollTop =
-      ui.list && typeof ui.list.scrollTop === "number" ? ui.list.scrollTop : 0;
     const pendingScrollTop = getInlineQueuePendingScrollTop();
     const desiredScrollTop =
       pendingScrollTop !== null ? pendingScrollTop : previousScrollTop;
@@ -207,21 +233,13 @@ export function createInlineQueueRenderer(options = {}) {
 
     restoreInlineQueueScroll(ui.list, desiredScrollTop);
     applyInlineQueuePendingFocus();
-    ui.container.dataset.empty = entries.length > 0 ? "0" : "1";
-    const targetId = currentEntry?.id || null;
-    const shouldAutoScroll =
-      Boolean(targetId) &&
-      (lastAutoScrollVideoId !== targetId ||
-        lastAutoScrollListId !== (inlinePlaylistState.currentListId || null));
-    if (shouldAutoScroll) {
-      window.requestAnimationFrame(() => {
-        if (autoScrollInlineQueueToCurrentItem(targetId) && inlineQueueUI.list) {
-          lastAutoScrollVideoId = targetId;
-          lastAutoScrollListId = inlinePlaylistState.currentListId || null;
-          setInlineQueuePendingScrollTop(inlineQueueUI.list.scrollTop);
-        }
-      });
+    if (focusedVideoId && document.activeElement === document.body) {
+      ui.list.querySelector(
+        `.video-item[data-video-id='${CSS.escape(focusedVideoId)}']`
+      )?.focus({ preventScroll: true });
     }
+    ui.container.dataset.empty = entries.length > 0 ? "0" : "1";
+    scheduleCurrentItemScroll(ui);
   }
 
   return {

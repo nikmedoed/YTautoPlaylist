@@ -3,6 +3,7 @@ export function getInlineQueueItemStyles() {
   return `
   }
   .yta-inline-queue__list {
+    overflow-anchor: none;
     list-style: none;
     margin: 0;
     padding: 0;

@@ -115,6 +115,35 @@ import {
 }
 
 {
+  const first = { id: 'indexVideo1', title: 'First', addedAt: 1 };
+  const selected = { id: 'indexVideo2', title: 'Selected locally', addedAt: 2 };
+  const local = {
+    lists: { default: { id: 'default', queue: [first, selected], currentIndex: 1 } },
+    currentListId: 'default',
+    currentVideoId: selected.id,
+    currentTabId: 42,
+  };
+  const remote = {
+    lists: { default: { id: 'default', queue: [selected, first], currentIndex: 1 } },
+    currentListId: 'default',
+    currentVideoId: first.id,
+  };
+  for (const merge of [mergeSyncStatesConservatively, mergeRemoteSyncState]) {
+    const merged = merge(local, remote);
+    assert.strictEqual(merged.currentTabId, 42);
+    assert.strictEqual(merged.currentVideoId, selected.id);
+    assert.strictEqual(merged.lists.default.currentIndex, 0);
+  }
+  const removed = mergeRemoteSyncState(local, {
+    ...remote,
+    lists: { default: { id: 'default', queue: [first] } },
+  });
+  assert.strictEqual(removed.currentVideoId, null);
+  assert.strictEqual(removed.currentTabId, 42);
+  console.log('sync keeps the local playback position when remote queue order changes');
+}
+
+{
   const merged = mergeSyncStatesConservatively(
     {
       lists: {

@@ -57,13 +57,6 @@ export function getInlineQueuePendingScrollTop() {
   return inlineQueuePendingScrollTop;
 }
 
-export function setInlineQueuePendingScrollTop(scrollTop) {
-  inlineQueuePendingScrollTop =
-    typeof scrollTop === "number" && Number.isFinite(scrollTop)
-      ? scrollTop
-      : null;
-}
-
 export function scrollElementBy(element, delta) {
   if (!element || typeof element.scrollTop !== "number") {
     return false;

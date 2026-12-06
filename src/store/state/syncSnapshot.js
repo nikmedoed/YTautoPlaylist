@@ -35,10 +35,12 @@ function normalizeListForSync(list) {
   return deepClone(list);
 }
 
-function findVideoInLists(lists, videoId) {
+function findVideoInLists(lists, videoId, preferredListId) {
   if (!videoId || !lists || typeof lists !== "object") {
     return null;
   }
+  const preferredIndex = lists[preferredListId]?.queue.findIndex((entry) => entry.id === videoId);
+  if (preferredIndex >= 0) return { listId: preferredListId, index: preferredIndex };
   for (const [listId, list] of Object.entries(lists)) {
     const queue = Array.isArray(list?.queue) ? list.queue : [];
     const index = queue.findIndex((entry) => entry?.id === videoId);
@@ -310,7 +312,7 @@ function mergeVideoProgress(primary = {}, secondary = {}) {
 }
 
 export function mergeSyncStatesConservatively(localInput, remoteInput) {
-  const local = buildSyncState(localInput);
+  const local = sanitizeState(localInput);
   const remote = buildSyncState(remoteInput);
   const history = mergeDatedEntries(remote.history, local.history, "watchedAt");
   const deletedHistory = mergeDatedEntries(
@@ -337,11 +339,14 @@ export function mergeSyncStatesConservatively(localInput, remoteInput) {
     history,
     videoProgress,
   });
-  return buildSyncState({
+  const current = findVideoInLists(lists, local.currentVideoId, local.currentListId);
+  if (current) lists[current.listId].currentIndex = current.index;
+  return sanitizeState({
     lists,
     listOrder: mergeListOrder(remote.listOrder, local.listOrder, lists),
-    currentListId: local.currentListId,
-    currentVideoId: local.currentVideoId,
+    currentListId: current?.listId ?? local.currentListId,
+    currentVideoId: current ? local.currentVideoId : null,
+    currentTabId: local.currentTabId,
     history,
     deletedHistory,
     deletedLists,
@@ -367,15 +372,18 @@ export function mergeRemoteSyncState(localInput, remoteInput, { replace = false 
     merged.currentListId = local.currentListId;
   }
 
-  const locatedCurrent = findVideoInLists(merged.lists, local.currentVideoId);
+  const locatedCurrent = findVideoInLists(
+    merged.lists, local.currentVideoId, local.currentListId
+  );
   if (locatedCurrent) {
     merged.currentListId = locatedCurrent.listId;
     merged.currentVideoId = local.currentVideoId;
     merged.lists[locatedCurrent.listId].currentIndex = locatedCurrent.index;
-  } else {
+  } else if (local.currentTabId === null) {
     const locatedRemoteCurrent = findVideoInLists(
       merged.lists,
-      remote.currentVideoId
+      remote.currentVideoId,
+      remote.currentListId
     );
     if (locatedRemoteCurrent) {
       merged.currentListId = locatedRemoteCurrent.listId;
@@ -383,6 +391,8 @@ export function mergeRemoteSyncState(localInput, remoteInput, { replace = false 
       merged.lists[locatedRemoteCurrent.listId].currentIndex =
         locatedRemoteCurrent.index;
     }
+  } else {
+    merged.currentVideoId = null;
   }
 
   if (!merged.lists[merged.currentListId]) {

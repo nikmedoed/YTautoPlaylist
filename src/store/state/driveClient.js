@@ -1,6 +1,6 @@
 // Google Drive appData transport. Authentication and HTTP details stay here so
 // playlist synchronization can focus on snapshots and conflict handling.
-import { getToken, clearToken, signInUser } from "../../auth.js";
+import { getToken, clearToken } from "../../auth.js";
 import { DRIVE_SYNC_FILE_NAME } from "./constants.js";
 import { parseDrivePayload } from "./driveSyncPayload.js";
 
@@ -35,9 +35,14 @@ async function driveFetch(
   }
   const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
   let response = await fetch(url, { ...init, headers });
-  if ((response.status === 401 || response.status === 403) && interactive) {
-    clearToken();
-    const refreshed = await signInUser();
+  if (response.status === 401) {
+    await clearToken();
+    const refreshed = await getToken({ interactive });
+    if (typeof shouldContinue === "function" && !shouldContinue()) {
+      const error = new Error("Playlist sync superseded by newer local changes");
+      error.code = "SYNC_SUPERSEDED";
+      throw error;
+    }
     response = await fetch(url, {
       ...init,
       headers: { ...headers, Authorization: `Bearer ${refreshed}` },
