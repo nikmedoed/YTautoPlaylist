@@ -986,7 +986,7 @@ function createManagerDetailActions({
   handleRemoveResult: handleRemoveResult2,
   loadState,
   openQuickFilter: openQuickFilter2,
-  sendMessage: sendMessage3,
+  sendMessage: sendMessage2,
   setStatus: setStatus2,
   showMoveMenu: showMoveMenu2
 }) {
@@ -1006,7 +1006,7 @@ function createManagerDetailActions({
       case "remove": {
         try {
           const appliedOptimistically = typeof applyRemoveLocally2 === "function" ? applyRemoveLocally2([videoId], listId) : false;
-          const response = await sendMessage3("playlist:remove", {
+          const response = await sendMessage2("playlist:remove", {
             videoId,
             listId,
             videoIds: [videoId]
@@ -1054,13 +1054,13 @@ function createManagerDetailActions({
           videoId,
           tabId: Number.isInteger(appState2?.currentTabId) ? appState2.currentTabId : void 0
         };
-        const response = await sendMessage3("playlist:postpone", payload);
+        const response = await sendMessage2("playlist:postpone", payload);
         if (response?.handled === false) {
           setStatus2("\u041D\u0435\u0442 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0433\u043E \u0432\u0438\u0434\u0435\u043E", "info", 3e3);
           return;
         }
       } else {
-        await sendMessage3("playlist:postponeVideo", { videoId, listId });
+        await sendMessage2("playlist:postponeVideo", { videoId, listId });
       }
       await loadState();
       setStatus2("\u0412\u0438\u0434\u0435\u043E \u043E\u0442\u043B\u043E\u0436\u0435\u043D\u043E", "success", 2200);
@@ -1073,6 +1073,7 @@ function createManagerDetailActions({
 
 // src/addResultMessages.js
 function normalizeAddResponse(response) {
+  if (response?.error) throw new Error(response.error);
   if (!response || typeof response !== "object") {
     return { state: null, requested: null, missing: 0, added: 0 };
   }
@@ -1190,7 +1191,7 @@ function createManagerModalController({
   getAppState,
   getSelectedListDetails,
   loadState,
-  sendMessage: sendMessage3,
+  sendMessage: sendMessage2,
   setStatus: setStatus2,
   toggleImportTarget: toggleImportTarget3
 }) {
@@ -1353,7 +1354,7 @@ function createManagerModalController({
   async function openYtdlpModalForList(listId) {
     if (!listId) return;
     try {
-      const details = await sendMessage3("playlist:getList", { listId });
+      const details = await sendMessage2("playlist:getList", { listId });
       const videoCount = buildVideoUrls(details?.queue).length;
       if (!details?.id || !videoCount) {
         setStatus2("\u0412 \u044D\u0442\u043E\u043C \u0441\u043F\u0438\u0441\u043A\u0435 \u043D\u0435\u0442 \u0432\u0438\u0434\u0435\u043E \u0434\u043B\u044F \u043A\u043E\u043C\u0430\u043D\u0434\u044B", "info", 2500);
@@ -1416,7 +1417,7 @@ function createManagerModalController({
     }
     setStatus2("\u0421\u043E\u0437\u0434\u0430\u044E \u0441\u043F\u0438\u0441\u043E\u043A...", "info", 0);
     try {
-      await sendMessage3("playlist:createList", {
+      await sendMessage2("playlist:createList", {
         name,
         freeze: Boolean(createFreeze.checked)
       });
@@ -1439,7 +1440,7 @@ function createManagerModalController({
       const text = await file.text();
       const data = JSON.parse(text);
       const mode = importModeSelect.value;
-      await sendMessage3("playlist:importList", {
+      await sendMessage2("playlist:importList", {
         data,
         mode,
         targetListId: mode === "append" ? importTargetSelect.value || null : null
@@ -1463,10 +1464,10 @@ function createManagerModalController({
     const tasks = [];
     const nextName = editName.value.trim();
     if (nextName && nextName !== list.name) {
-      tasks.push(sendMessage3("playlist:renameList", { listId: list.id, name: nextName }));
+      tasks.push(sendMessage2("playlist:renameList", { listId: list.id, name: nextName }));
     }
     if (list.id !== defaultListId && Boolean(editFreeze.checked) !== Boolean(list.freeze)) {
-      tasks.push(sendMessage3("playlist:setFreeze", { listId: list.id, freeze: editFreeze.checked }));
+      tasks.push(sendMessage2("playlist:setFreeze", { listId: list.id, freeze: editFreeze.checked }));
     }
     if (tasks.length) {
       await Promise.all(tasks);
@@ -1495,11 +1496,12 @@ function createManagerModalController({
     setButtonLoading(submitBtn, true);
     setStatus2(`\u0414\u043E\u0431\u0430\u0432\u043B\u044F\u044E ${ids.length} \u0432\u0438\u0434\u0435\u043E...`, "info", 0);
     try {
-      const response = await sendMessage3("playlist:addByIds", {
+      const response = await sendMessage2("playlist:addByIds", {
         videoIds: ids,
         listId: selectedListDetails2.id,
         ensureDefault: false
       });
+      if (response?.error) throw new Error(response.error);
       await loadState();
       setAddLinksResultStatus(response, ids.length);
       closeModal(addLinksModal);
@@ -1568,7 +1570,7 @@ function createManagerListActions({
   managerModalController: managerModalController2,
   registerPlaylistCreationState: registerPlaylistCreationState2,
   releasePlaylistCreationState: releasePlaylistCreationState2,
-  sendMessage: sendMessage3,
+  sendMessage: sendMessage2,
   setStatus: setStatus2,
   syncCurrentListSelection
 }) {
@@ -1616,7 +1618,7 @@ function createManagerListActions({
     }
   }
   async function exportList(listId) {
-    const response = await sendMessage3("playlist:exportList", { listId });
+    const response = await sendMessage2("playlist:exportList", { listId });
     if (!response || !response.data) {
       setStatus2("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u044D\u043A\u0441\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u0442\u044C", "error", 3500);
       return;
@@ -1641,7 +1643,7 @@ function createManagerListActions({
     if (button) setButtonLoading(button, true);
     setStatus2("\u0421\u043E\u0437\u0434\u0430\u044E \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 \u044E\u0442\u0443\u0431...", "info", 0);
     try {
-      const result = await sendMessage3("playlist:createYouTubePlaylist", { listId });
+      const result = await sendMessage2("playlist:createYouTubePlaylist", { listId });
       if (!result || result.error) {
         setStatus2(mapPlaylistCreationError(result?.error), "error", 5e3);
         return;
@@ -1671,7 +1673,7 @@ function createManagerListActions({
     const move = confirm(
       "\u041F\u0435\u0440\u0435\u043D\u0435\u0441\u0442\u0438 \u0432\u0441\u0435 \u0432\u0438\u0434\u0435\u043E \u0432 \u043E\u0441\u043D\u043E\u0432\u043D\u043E\u0439 \u0441\u043F\u0438\u0441\u043E\u043A?\n\u041E\u041A \u2014 \u043F\u0435\u0440\u0435\u043D\u0435\u0441\u0442\u0438, \u041E\u0442\u043C\u0435\u043D\u0430 \u2014 \u0443\u0434\u0430\u043B\u0438\u0442\u044C \u043E\u043A\u043E\u043D\u0447\u0430\u0442\u0435\u043B\u044C\u043D\u043E."
     );
-    await sendMessage3("playlist:removeList", {
+    await sendMessage2("playlist:removeList", {
       listId,
       mode: move ? "move" : "discard"
     });
@@ -1691,7 +1693,7 @@ function registerManagerBulkActions({
   handleRemoveResult: handleRemoveResult2,
   loadState,
   selectionController: selectionController2,
-  sendMessage: sendMessage3,
+  sendMessage: sendMessage2,
   setStatus: setStatus2,
   showMoveMenu: showMoveMenu2,
   updateRemoveWatchedButton: updateRemoveWatchedButton2
@@ -1702,7 +1704,7 @@ function registerManagerBulkActions({
     if (!selectedListDetails2?.id || !videoIds.length) return false;
     const listId = selectedListDetails2.id;
     const appliedOptimistically = typeof applyRemoveLocally2 === "function" ? applyRemoveLocally2(videoIds, listId) : false;
-    const response = await sendMessage3("playlist:remove", {
+    const response = await sendMessage2("playlist:remove", {
       listId,
       videoIds
     });
@@ -1768,7 +1770,7 @@ function registerManagerBulkActions({
       const count = videoIds.length;
       bulkPostponeBtn.disabled = true;
       try {
-        await sendMessage3("playlist:postponeVideos", {
+        await sendMessage2("playlist:postponeVideos", {
           videoIds,
           listId: selectedListDetails2.id
         });
@@ -2392,7 +2394,7 @@ function createManagerStateController({
   getSelectedListId,
   moveMenu: moveMenu2,
   selectionController: selectionController2,
-  sendMessage: sendMessage3,
+  sendMessage: sendMessage2,
   setAppState,
   setSelectedListDetails,
   setSelectedListId,
@@ -2428,7 +2430,7 @@ function createManagerStateController({
     const previousCurrentListId = appState2?.currentListId ?? null;
     if (appState2) appState2.currentListId = listId;
     try {
-      const state = await sendMessage3("playlist:setCurrentList", { listId });
+      const state = await sendMessage2("playlist:setCurrentList", { listId });
       if (state && Array.isArray(state.lists)) {
         setAppState(state);
         ensureSelectedList(state);
@@ -2464,7 +2466,7 @@ function createManagerStateController({
     }
   }
   async function loadState() {
-    const state = await sendMessage3("playlist:getState");
+    const state = await sendMessage2("playlist:getState");
     if (!state || !Array.isArray(state.lists)) return;
     setAppState(state);
     ensureSelectedList(state);
@@ -2598,7 +2600,7 @@ function createManagerStateController({
     }
     setSelectedListId(listId);
     const syncPromise = syncCurrent ? syncCurrentListSelection(listId) : Promise.resolve();
-    const details = await sendMessage3("playlist:getList", { listId });
+    const details = await sendMessage2("playlist:getList", { listId });
     await syncPromise;
     if (!details) {
       setSelectedListDetails(null);
@@ -2897,7 +2899,7 @@ function createManagerMoveActions({
   getAppState,
   getSelectedListDetails,
   loadState,
-  sendMessage: sendMessage3,
+  sendMessage: sendMessage2,
   setStatus: setStatus2
 }) {
   const moveMenu2 = createMoveMenu({
@@ -2917,19 +2919,13 @@ function createManagerMoveActions({
         "info"
       );
       try {
-        if (videoIds.length === 1) {
-          await sendMessage3("playlist:moveVideo", {
-            videoId: videoIds[0],
-            targetListId
-          });
-          setStatus2("\u0412\u0438\u0434\u0435\u043E \u043F\u0435\u0440\u0435\u043D\u0435\u0441\u0435\u043D\u043E", "success", 2500);
-        } else {
-          await sendMessage3("playlist:moveVideos", {
-            videoIds,
-            targetListId
-          });
-          setStatus2(`\u041F\u0435\u0440\u0435\u043D\u0435\u0441\u0435\u043D\u043E ${videoIds.length} \u0432\u0438\u0434\u0435\u043E`, "success", 2500);
-        }
+        const result = await sendMessage2("playlist:moveVideos", {
+          videoIds,
+          sourceListId: context.sourceListId,
+          targetListId
+        });
+        if (result?.error) throw new Error(result.error);
+        setStatus2(isBulk ? `\u041F\u0435\u0440\u0435\u043D\u0435\u0441\u0435\u043D\u043E ${videoIds.length} \u0432\u0438\u0434\u0435\u043E` : "\u0412\u0438\u0434\u0435\u043E \u043F\u0435\u0440\u0435\u043D\u0435\u0441\u0435\u043D\u043E", "success", 2500);
         await loadState();
         if (isBulk) clearSelection2();
       } catch (err) {
@@ -4123,7 +4119,7 @@ function createCollectionAvailabilityController({
   refreshState,
   setLoading,
   setStatus: setStatus2,
-  sendMessage: sendMessage3
+  sendMessage: sendMessage2
 }) {
   let isCollecting = false;
   let collectionCooldownTimer = null;
@@ -4229,7 +4225,7 @@ function createCollectionAvailabilityController({
     setStatus2("\u0421\u043E\u0431\u0438\u0440\u0430\u044E \u043D\u043E\u0432\u044B\u0435 \u0432\u0438\u0434\u0435\u043E...", "info", 0);
     updateAvailability();
     try {
-      const result = await sendMessage3("playlist:collectSubscriptions");
+      const result = await sendMessage2("playlist:collectSubscriptions");
       if (result?.error === "ON_COOLDOWN") {
         if (result?.state) {
           await applyState?.(result.state);
@@ -4272,8 +4268,8 @@ function createCollectionAvailabilityController({
 }
 
 // src/popup/modules/sync/versions.js
-async function chooseCloudVersion(sendMessage3) {
-  const status = await sendMessage3("sync:getStatus", { refreshRemote: true });
+async function chooseCloudVersion(sendMessage2) {
+  const status = await sendMessage2("sync:getStatus", { refreshRemote: true });
   if (status?.drive?.lastError && !status.drive.remoteAvailable) {
     throw new Error(status.drive.lastError);
   }
@@ -4434,7 +4430,7 @@ function createPopupSyncController({
   pushBtn,
   restoreBtn,
   replaceBtn = null,
-  sendMessage: sendMessage3,
+  sendMessage: sendMessage2,
   setStatus: setStatus2 = () => {
   },
   refreshState = () => {
@@ -4484,7 +4480,7 @@ function createPopupSyncController({
     if (refreshInFlight) return;
     refreshInFlight = true;
     try {
-      const status = await sendMessage3("sync:getStatus", { refreshRemote });
+      const status = await sendMessage2("sync:getStatus", { refreshRemote });
       renderStatus(status);
     } catch (err) {
       console.error("Failed to load popup sync status", err);
@@ -4534,20 +4530,20 @@ function createPopupSyncController({
   }
   pullBtn?.addEventListener("click", () => {
     runAction(
-      () => sendMessage3("sync:pullRemote"),
+      () => sendMessage2("sync:pullRemote"),
       (result) => result?.playlistImported || result?.settingsImported ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: result?.driveReason === "local-pending" ? "\u0415\u0441\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F. \u0417\u0430\u043C\u0435\u043D\u0430 \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430 \u043D\u0430 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435 \u0441\u043F\u0438\u0441\u043A\u043E\u0432." : result?.driveReason && !isBenignSyncError(result.driveReason) ? friendlySyncError(result.driveReason) : "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B", kind: "warning" },
       true
     );
   });
   pushBtn?.addEventListener("click", () => {
     runAction(
-      () => sendMessage3("sync:pushLocal", { force: true }),
+      () => sendMessage2("sync:pushLocal", { force: true }),
       (result) => result?.drivePushed || result?.playlistPushed || result?.settingsPushed ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E" : { text: friendlySyncError(result?.driveReason), kind: "error" }
     );
   });
   replaceBtn?.addEventListener("click", () => {
     runAction(
-      () => sendMessage3("sync:replaceLocalFromRemote"),
+      () => sendMessage2("sync:replaceLocalFromRemote"),
       (result) => result?.playlistImported ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0437\u0430\u043C\u0435\u043D\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: friendlySyncError(result?.driveReason), kind: "error" },
       true
     );
@@ -4555,8 +4551,8 @@ function createPopupSyncController({
   restoreBtn?.addEventListener("click", () => {
     runAction(
       async () => {
-        const hash = await chooseCloudVersion(sendMessage3);
-        return hash ? sendMessage3("sync:restoreCloudVersion", { hash }) : { cancelled: true };
+        const hash = await chooseCloudVersion(sendMessage2);
+        return hash ? sendMessage2("sync:restoreCloudVersion", { hash }) : { cancelled: true };
       },
       (result) => result?.cancelled ? "\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u043E" : result?.restored ? "\u041E\u0442\u043A\u0430\u0442 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D" : { text: result?.reason === "no-playlist-backup" ? "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430" : friendlySyncError(result?.reason), kind: "error" },
       true
@@ -4832,7 +4828,7 @@ var { moveMenu, showMoveMenu } = createManagerMoveActions({
   getAppState: () => appState,
   getSelectedListDetails: () => selectedListDetails,
   loadState: () => managerStateController.loadState(),
-  sendMessage: sendMessage2,
+  sendMessage,
   setStatus
 });
 var managerModalController = createManagerModalController({
@@ -4841,7 +4837,7 @@ var managerModalController = createManagerModalController({
   getAppState: () => appState,
   getSelectedListDetails: () => selectedListDetails,
   loadState: () => managerStateController.loadState(),
-  sendMessage: sendMessage2,
+  sendMessage,
   setStatus,
   toggleImportTarget: toggleImportTarget2
 });
@@ -4851,7 +4847,7 @@ var handleDetailAction = createManagerDetailActions({
   handleRemoveResult,
   loadState: recoverManagerState,
   openQuickFilter,
-  sendMessage: sendMessage2,
+  sendMessage,
   setStatus,
   showMoveMenu
 });
@@ -4864,7 +4860,7 @@ managerStateController = createManagerStateController({
   getSelectedListId: () => selectedListId,
   moveMenu,
   selectionController,
-  sendMessage: sendMessage2,
+  sendMessage,
   setAppState: (state) => {
     appState = state;
   },
@@ -4895,7 +4891,7 @@ var managerSyncController = createPopupSyncController({
   pushBtn: elements.managerSyncPush,
   restoreBtn: elements.managerSyncRestore,
   replaceBtn: document.getElementById("managerSyncReplace"),
-  sendMessage: sendMessage2,
+  sendMessage,
   setStatus,
   refreshState: () => managerStateController.loadState()
 });
@@ -4917,7 +4913,7 @@ managerSection = createCollectionAvailabilityController({
   getPlaylistState: () => appState || {},
   getSelectedListId: () => selectedListId,
   refreshState: managerStateController.loadState,
-  sendMessage: sendMessage2,
+  sendMessage,
   setLoading: setButtonLoading,
   setStatus
 });
@@ -4929,7 +4925,7 @@ var { handleListAction } = createManagerListActions({
   managerModalController,
   registerPlaylistCreationState,
   releasePlaylistCreationState,
-  sendMessage: sendMessage2,
+  sendMessage,
   setStatus,
   syncCurrentListSelection: managerStateController.syncCurrentListSelection
 });
@@ -4972,9 +4968,6 @@ async function syncManagerCollectionState(state) {
   } else {
     managerSection.updateAvailability();
   }
-}
-async function sendMessage2(type, payload = {}) {
-  return sendMessage(type, payload, { label: "sendMessage failed" });
 }
 function buildDetailsAfterRemoval(videoIds, listId) {
   if (!selectedListDetails?.id || selectedListDetails.id !== listId) {
@@ -5031,7 +5024,7 @@ async function reorderVideo({ videoId, targetIndex, listId }) {
     return;
   }
   try {
-    const state = await sendMessage2("playlist:reorder", {
+    const state = await sendMessage("playlist:reorder", {
       videoId,
       targetIndex,
       listId: listId || selectedListDetails?.id || null
@@ -5060,7 +5053,7 @@ registerManagerBulkActions({
   handleRemoveResult,
   loadState: recoverManagerState,
   selectionController,
-  sendMessage: sendMessage2,
+  sendMessage,
   setStatus,
   showMoveMenu,
   updateRemoveWatchedButton: () => updateRemoveWatchedButton(

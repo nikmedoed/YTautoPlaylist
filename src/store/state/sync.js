@@ -7,15 +7,7 @@ import {
   SYNC_RETRY_MS,
 } from "./constants.js";
 import { sanitizeState } from "./sanitizers.js";
-import {
-  buildSyncSnapshot,
-  buildSyncState,
-  getSyncStateFingerprint,
-  hasSyncableUserData,
-  mergeSyncStatesConservatively,
-  mergeRemoteSyncState,
-  normalizeSyncTimestamp,
-} from "./syncSnapshot.js";
+import { getSyncStateFingerprint, normalizeSyncTimestamp } from "./syncSnapshot.js";
 
 let playlistMutationVersion = 0;
 let latestPlaylistMutationAt = 0;

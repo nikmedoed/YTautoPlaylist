@@ -28,17 +28,6 @@ function isBenignSyncError(error) {
   );
 }
 
-function formatShortTime(timestamp) {
-  const value = Number(timestamp) || 0;
-  if (!value) return "нет";
-  return new Date(value).toLocaleString("ru-RU", {
-    day: "2-digit",
-    month: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
 function formatFullTime(timestamp) {
   const value = Number(timestamp) || 0;
   if (!value) return "нет данных";

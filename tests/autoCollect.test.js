@@ -56,14 +56,17 @@ import { __setCallApi } from '../src/youtube-api/transport.js';
       seenIds: [],
     },
   });
+  let requests = 0;
   __setCallApi(async () => {
+    requests += 1;
     throw new Error('subscription fetch failed');
   });
   try {
-    await assert.rejects(
-      () => collectAndAppendSubscriptions({ origin: 'test' }),
-      /subscription fetch failed/
+    const runs = ['manual', 'auto'].map((origin) =>
+      assert.rejects(collectAndAppendSubscriptions({ origin }), /subscription fetch failed/)
     );
+    await Promise.all(runs);
+    assert.strictEqual(requests, 1);
     const meta = await getAutoCollectMeta();
     assert.strictEqual(meta.lastRunAt, previousLastRunAt);
     assert.strictEqual(meta.lastAdded, 4);

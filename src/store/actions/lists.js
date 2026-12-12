@@ -10,8 +10,6 @@ import {
 import { addVideos } from "./queue.js";
 import {
   bumpListRevision,
-  ensureDefaultRefreshFlag,
-  ensureNotificationQueue,
   generateListId,
   markListEmpty,
   rememberAutoCollectSeenIds,
@@ -63,14 +61,31 @@ export async function setListFreeze(listId, freeze) {
   });
 }
 
+function appendMissingVideos(state, source, target) {
+  const existingIds = new Set(target.queue.map((item) => item.id));
+  const appendedIds = [];
+  for (const entry of source.queue) {
+    if (!existingIds.has(entry.id)) {
+      target.queue.push(entry);
+      existingIds.add(entry.id);
+      appendedIds.push(entry.id);
+    }
+  }
+  if (appendedIds.length) bumpListRevision(target);
+  if (target.id === DEFAULT_LIST_ID) {
+    rememberAutoCollectSeenIds(state, appendedIds);
+  }
+  if (target.currentIndex === null && target.queue.length) {
+    target.currentIndex = 0;
+  }
+}
+
 function detachList(state, listId) {
   const list = state.lists[listId];
   delete state.lists[listId];
   state.listOrder = state.listOrder.filter((id) => id !== listId);
   if (state.currentListId === listId) {
     state.currentListId = DEFAULT_LIST_ID;
-  }
-  if (state.currentListId === DEFAULT_LIST_ID) {
     state.currentVideoId = null;
   }
   return list;
@@ -85,6 +100,10 @@ export async function removeList(
   }
   return withState((state) => {
     ensureListExists(state, listId);
+    if (mode !== "delete") {
+      ensureListExists(state, targetListId || DEFAULT_LIST_ID);
+      if (targetListId === listId) throw new Error("Cannot move a list into itself");
+    }
     const list = detachList(state, listId);
     state.deletedLists = {
       ...(state.deletedLists || {}),
@@ -92,27 +111,12 @@ export async function removeList(
     };
     if (mode === "delete") {
       if (list.queue.length) {
-        ensureNotificationQueue(state);
         markListEmpty(state, list);
       }
       return state;
     }
     const target = resolveList(state, targetListId || DEFAULT_LIST_ID);
-    const existingIds = new Set(target.queue.map((item) => item.id));
-    const appendedIds = [];
-    for (const entry of list.queue) {
-      if (!existingIds.has(entry.id)) {
-        target.queue.push(entry);
-        existingIds.add(entry.id);
-        appendedIds.push(entry.id);
-      }
-    }
-    if (target.id === DEFAULT_LIST_ID) {
-      rememberAutoCollectSeenIds(state, appendedIds);
-    }
-    if (target.currentIndex === null && target.queue.length) {
-      target.currentIndex = 0;
-    }
+    appendMissingVideos(state, list, target);
     return state;
   });
 }
@@ -223,31 +227,9 @@ export async function moveAllVideos(sourceListId, targetListId) {
     if (!source.queue.length) {
       return state;
     }
-    const existingIds = new Set(target.queue.map((item) => item.id));
-    let appended = false;
-    const appendedIds = [];
-    const sourceIds = [];
-    for (const entry of source.queue) {
-      if (source.id === DEFAULT_LIST_ID && entry?.id) {
-        sourceIds.push(entry.id);
-      }
-      if (!existingIds.has(entry.id)) {
-        target.queue.push(entry);
-        appended = true;
-        appendedIds.push(entry.id);
-      }
-    }
-    if (source.id === DEFAULT_LIST_ID && sourceIds.length) {
-      rememberAutoCollectSeenIds(state, sourceIds);
-    }
-    if (appended) {
-      if (target.id === DEFAULT_LIST_ID) {
-        rememberAutoCollectSeenIds(state, appendedIds);
-      }
-      bumpListRevision(target);
-    }
-    if (target.currentIndex === null && target.queue.length) {
-      target.currentIndex = 0;
+    appendMissingVideos(state, source, target);
+    if (source.id === DEFAULT_LIST_ID) {
+      rememberAutoCollectSeenIds(state, source.queue.map((entry) => entry.id));
     }
     if (state.currentListId === source.id && state.currentVideoId) {
       state.currentVideoId = null;
@@ -256,12 +238,6 @@ export async function moveAllVideos(sourceListId, targetListId) {
     source.queue = [];
     source.currentIndex = null;
     bumpListRevision(source);
-    if (sourceWasDefault) {
-      state.pendingDefaultRefresh = true;
-    }
-    if (targetListId === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    }
     if (!sourceWasDefault) {
       markListEmpty(state, source);
     }

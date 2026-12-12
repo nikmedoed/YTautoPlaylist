@@ -28,16 +28,8 @@ export default [
       },
     },
     rules: {
-      'no-unused-vars': 'off',
-      'no-undef': 'off',
-      'no-func-assign': 'off',
+      'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none' }],
       'no-empty': ['error', { allowEmptyCatch: true }],
-    },
-  },
-  {
-    files: ['src/content/**/*.js'],
-    rules: {
-      'no-undef': 'error',
     },
   },
   {

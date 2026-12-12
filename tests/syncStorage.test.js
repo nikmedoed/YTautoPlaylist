@@ -2,6 +2,7 @@
 import assert from 'assert';
 import {
   addVideos,
+  removeList, replaceState, getListStorageKey,
   buildSyncSnapshot,
   buildSyncState,
   getState,
@@ -363,5 +364,36 @@ function installChromeStorageMock() {
     console.log('pending playlist Drive push merges changed remote baseline first');
   } finally {
     chromeMock.restore();
+  }
+}
+
+{
+  const { stores, restore } = installChromeStorageMock();
+  try {
+    await replaceState({
+      currentListId: 'default',
+      currentVideoId: 'playing0001',
+      lists: {
+        default: { queue: [{ id: 'playing0001' }] },
+        extra: { queue: [{ id: 'playing0001' }, { id: 'transfer001' }] },
+      },
+    });
+    const local = globalThis.chrome.storage.local;
+    const set = local.set;
+    local.set = async () => { throw new Error('quota'); };
+    await assert.rejects(removeList('extra'), /quota/);
+    assert.strictEqual(stores.local[getListStorageKey('extra')].queue.length, 2);
+    local.set = set;
+    await removeList('extra');
+    // A new storage object bypasses the service worker's in-memory cache.
+    globalThis.chrome.storage.local = { ...local };
+    const state = await getState();
+    assert.strictEqual(state.currentVideoId, 'playing0001');
+    assert.strictEqual(state.lists.extra, undefined);
+    assert.deepStrictEqual(state.lists.default.queue.map(({ id }) => id),
+      ['playing0001', 'transfer001']);
+    console.log('list transfer survives reload and a failed write preserves the source');
+  } finally {
+    restore();
   }
 }

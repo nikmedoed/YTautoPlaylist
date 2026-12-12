@@ -46,6 +46,7 @@ export function createAddActionsController({
     setLoading(button, true);
     setStatus("Ищу видео...", "info");
     try {
+      const listId = getSelectedListId() || defaultListId;
       const collect = await sendMessage("collector:collect", { scope });
       if (collect?.error) {
         if (collect.error === "NOT_ALLOWED") {
@@ -73,7 +74,7 @@ export function createAddActionsController({
       const uniqueRequested = Array.from(new Set(ids)).length;
       const response = await sendMessage("playlist:addByIds", {
         videoIds: ids,
-        listId: getSelectedListId() || defaultListId,
+        listId,
       });
       const { state, requested, missing, added } = normalizeAddResponse(response);
       if (!state) {

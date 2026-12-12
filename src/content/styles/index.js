@@ -1,4 +1,5 @@
 // Injected index styles. Exports CSS text used by the content script for YouTube-page UI.
+import { getInlineMoveMenuStyles } from "./inline-move-menu.js";
 import { STYLE_ID } from "../core/base.js";
 import { getInlineQueueItemStyles } from "./inline-queue-items.js";
 import { getInlineQueueShellStyles } from "./inline-queue.js";
@@ -15,6 +16,7 @@ export function injectStyles() {
   ${getPlaybackStyles()}
   ${getInlineQueueShellStyles()}
   ${getInlineQueueItemStyles()}
+  ${getInlineMoveMenuStyles()}
   ${getInlineQueueCompactStyles()}
   ${getPageActionStyles()}`;
   document.head.appendChild(style);

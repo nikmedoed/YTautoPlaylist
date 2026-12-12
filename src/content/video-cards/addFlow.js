@@ -1,5 +1,6 @@
 // Video-card add flow. Resolves target list payloads and sends video or playlist add requests.
 import {
+  inlinePlaylistState,
   sendMessage,
 } from "../core/base.js";
 import {
@@ -83,14 +84,8 @@ export function showPlaylistSuccess(
 }
 
 export async function sendInlineAddRequest({ playlistId, videoId }) {
-  const payload = playlistId
-    ? {
-        playlistId,
-      }
-    : {
-        videoIds: [videoId],
-      };
+  const listId = inlinePlaylistState.currentListId;
   return playlistId
-    ? sendMessage("playlist:addPlaylist", payload)
-    : sendMessage("playlist:addByIds", payload);
+    ? sendMessage("playlist:addPlaylist", { playlistId, listId })
+    : sendMessage("playlist:addByIds", { videoIds: [videoId], listId });
 }

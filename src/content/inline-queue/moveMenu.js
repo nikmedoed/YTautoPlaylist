@@ -118,13 +118,14 @@ function handleInlineMoveMenuClick(event) {
   if (!targetListId) {
     return;
   }
-  const videoId = inlineMoveMenu.videoId;
+  const { videoId, listId: sourceListId } = inlineMoveMenu;
   hideInlineMoveMenu();
   if (!videoId) {
     return;
   }
-  sendMessage("playlist:moveVideo", { videoId, targetListId })
+  sendMessage("playlist:moveVideo", { videoId, sourceListId, targetListId })
     .then((state) => {
+      if (state?.error) throw new Error(state.error);
       if (state && typeof state === "object") {
         inlineMoveMenuContext.updateInlinePlaylistState?.(state);
       }

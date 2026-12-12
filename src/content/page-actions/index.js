@@ -109,6 +109,7 @@ async function syncPlaybackAfterManualAdd(videoId) {
 
 async function addVideoIds(videoIds, options = {}) {
   const {
+    listId = inlinePlaylistState.currentListId,
     scopeLabel = "",
     alreadyMessage = "",
     fallbackRequested = Array.isArray(videoIds) ? videoIds.length : null,
@@ -116,6 +117,7 @@ async function addVideoIds(videoIds, options = {}) {
   const safeIds = Array.isArray(videoIds) ? videoIds : [];
   const payload = {
     videoIds: safeIds,
+    listId,
   };
   const response = await sendMessage("playlist:addByIds", payload);
   const { state: presentation, requested, missing, added } = normalizeAddResponse(
@@ -217,6 +219,7 @@ async function handleAddAllFromPage() {
   ensurePageActions();
   if (pageActions.addAll) pageActions.addAll.disabled = true;
   pageActions.cancelRequested = false;
+  const listId = inlinePlaylistState.currentListId;
   const controller = new AbortController();
   pageActions.collectAbort = controller;
   setCollectingAllState(true);
@@ -260,6 +263,7 @@ async function handleAddAllFromPage() {
     }
     pageActions.collectAbort = null;
     const { summary } = await addVideoIds(uniqueIds, {
+      listId,
       scopeLabel: aborted ? "найденные видео" : "видео на странице",
       fallbackRequested: uniqueIds.length,
     });

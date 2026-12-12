@@ -1,5 +1,6 @@
 // Add-result messages. Normalizes add responses and builds shared popup/content status text.
 export function normalizeAddResponse(response) {
+  if (response?.error) throw new Error(response.error);
   if (!response || typeof response !== "object") {
     return { state: null, requested: null, missing: 0, added: 0 };
   }

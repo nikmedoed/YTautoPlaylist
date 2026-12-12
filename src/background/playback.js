@@ -18,38 +18,30 @@ function buildWatchUrl(videoId) {
   return `https://www.youtube.com/watch?v=${videoId}`;
 }
 
-function extractTabUrl(tab) {
-  if (!tab || typeof tab !== "object") {
-    return null;
-  }
-  if (typeof tab.url === "string" && tab.url) {
-    return tab.url;
-  }
-  if (typeof tab.pendingUrl === "string" && tab.pendingUrl) {
-    return tab.pendingUrl;
+function youtubeTabUrl(tab) {
+  try {
+    const url = new URL(tab?.pendingUrl || tab?.url);
+    const host = url.hostname;
+    if (host === "youtu.be" || host === "www.youtu.be" ||
+        host === "youtube.com" || host.endsWith(".youtube.com")) return url.href;
+  } catch {
+    // A discarded or closed tab may have no URL.
   }
   return null;
 }
 
-function isYouTubeUrl(url) {
-  if (typeof url !== "string" || !url) {
-    return false;
-  }
+async function reuseVideoTab(tab, videoId, activate) {
+  const url = youtubeTabUrl(tab);
+  if (!url) return null;
   try {
-    const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
-    if (host === "youtu.be" || host === "www.youtu.be") {
-      return true;
+    if (parseVideoId(url) === videoId) {
+      return activate ? await chrome.tabs.update(tab.id, { active: true }) : tab;
     }
-    return host === "youtube.com" || host.endsWith(".youtube.com");
-  } catch {
-    return false;
+    return await chrome.tabs.update(tab.id, { url: buildWatchUrl(videoId), active: activate });
+  } catch (err) {
+    console.warn("Failed to reuse YouTube tab", err);
+    return null;
   }
-}
-
-function isSameVideoInTab(tab, videoId) {
-  const currentId = parseVideoId(extractTabUrl(tab));
-  return Boolean(currentId && currentId === videoId);
 }
 
 async function ensureTab(tabId) {
@@ -59,14 +51,6 @@ async function ensureTab(tabId) {
   } catch {
     return null;
   }
-}
-
-async function resolvePreferredTab(preferredIds = []) {
-  for (const id of preferredIds) {
-    const tab = await ensureTab(id);
-    if (tab) return tab;
-  }
-  return null;
 }
 
 function findVideoLocation(state, videoId) {
@@ -101,23 +85,9 @@ async function openVideo(videoId, options = {}) {
     ) {
       preferred.push(stateHint.currentTabId);
     }
-    const resolved = await resolvePreferredTab(preferred);
-    if (resolved) {
-      try {
-        if (isSameVideoInTab(resolved, videoId)) {
-          targetTab = activate
-            ? await chrome.tabs.update(resolved.id, { active: true })
-            : resolved;
-        } else {
-          targetTab = await chrome.tabs.update(resolved.id, {
-            url,
-            active: activate,
-          });
-        }
-      } catch (err) {
-        console.warn("Failed to reuse tab, opening new one", err);
-        targetTab = null;
-      }
+    for (const id of preferred) {
+      targetTab = await reuseVideoTab(await ensureTab(id), videoId, activate);
+      if (targetTab) break;
     }
   }
   if (!targetTab && !forceNewTab) {
@@ -126,23 +96,7 @@ async function openVideo(videoId, options = {}) {
         active: true,
         lastFocusedWindow: true,
       });
-      if (activeTab && isYouTubeUrl(extractTabUrl(activeTab))) {
-        try {
-          if (isSameVideoInTab(activeTab, videoId)) {
-            targetTab = activate
-              ? await chrome.tabs.update(activeTab.id, { active: true })
-              : activeTab;
-          } else {
-            targetTab = await chrome.tabs.update(activeTab.id, {
-              url,
-              active: activate,
-            });
-          }
-        } catch (err) {
-          console.warn("Failed to reuse active YouTube tab", err);
-          targetTab = null;
-        }
-      }
+      targetTab = await reuseVideoTab(activeTab, videoId, activate);
     } catch (err) {
       console.warn("Failed to query active tab", err);
     }
@@ -239,7 +193,7 @@ export function advanceToNext(options = {}) {
 
 async function advanceAfterVideoEnd({ tabId, videoId }) {
   const tab = await ensureTab(tabId);
-  if (!tab || parseVideoId(tab.pendingUrl || tab.url) !== videoId) {
+  if (!tab || parseVideoId(youtubeTabUrl(tab)) !== videoId) {
     return { handled: false, reason: "STALE_VIDEO_END" };
   }
   const { state, finished } = await finishPlaybackVideo(videoId, tabId);
@@ -252,7 +206,25 @@ async function advanceAfterVideoEnd({ tabId, videoId }) {
       console.error("Auto collection after advancing failed", err);
     });
   }
-  return { handled: Boolean(nextVideoId), nextVideoId, state: buildPresentationState(state) };
+  const response = { handled: Boolean(nextVideoId), nextVideoId, state: buildPresentationState(state) };
+  if (!nextVideoId) return response;
+
+  // The player can be replaced before the message response reaches the page.
+  // Recheck ownership and pending manual navigation after the store write.
+  const [latest, source] = await Promise.all([getState(), ensureTab(tabId)]);
+  if (!source || parseVideoId(youtubeTabUrl(source)) !== videoId ||
+      latest.currentVideoId !== nextVideoId || latest.currentListId !== state.currentListId ||
+      (latest.currentTabId !== null && latest.currentTabId !== tabId)) {
+    return { handled: false, reason: "STALE_VIDEO_END" };
+  }
+  try {
+    await chrome.tabs.update(tabId, { url: buildWatchUrl(nextVideoId) });
+    response.navigated = true;
+  } catch (error) {
+    // Let the original page navigate if Chrome rejected the tab update.
+    console.warn("Failed to advance playback tab", error);
+  }
+  return response;
 }
 
 async function advanceVideo(options) {

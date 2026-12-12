@@ -1,7 +1,6 @@
 // Store actions for auto-collection metadata. Contains last-run, cooldown, counters, and seen-id updates.
 import {
   getState,
-  replaceState,
   ensureListExists,
   DEFAULT_LIST_ID,
 } from "../state/index.js";
@@ -32,8 +31,7 @@ export async function shouldAutoRefreshDefault() {
   const defaultList = state.lists[DEFAULT_LIST_ID];
   const meta = ensureAutoCollectMeta(state);
   const queueLength = defaultList ? defaultList.queue.length : 0;
-  const needRefresh =
-    Boolean(state.pendingDefaultRefresh) || (defaultList && queueLength <= 2);
+  const needRefresh = queueLength <= 2;
   const now = Date.now();
   const onCooldown =
     meta.nextAutoCollectAt && meta.nextAutoCollectAt > now && needRefresh;
@@ -44,22 +42,14 @@ export async function shouldAutoRefreshDefault() {
   };
 }
 
-export async function clearPendingDefaultRefresh() {
-  return withState((state) => {
-    delete state.pendingDefaultRefresh;
+export async function consumePendingNotifications() {
+  if (!(await getState()).pendingNotifications?.length) return [];
+  let notifications;
+  await withState((state) => {
+    notifications = state.pendingNotifications || [];
+    delete state.pendingNotifications;
     return state;
   });
-}
-
-export async function consumePendingNotifications() {
-  const state = await getState();
-  const notifications = Array.isArray(state.pendingNotifications)
-    ? state.pendingNotifications.slice()
-    : [];
-  if (notifications.length) {
-    state.pendingNotifications = [];
-    await replaceState(state);
-  }
   return notifications;
 }
 
@@ -94,7 +84,7 @@ export async function queueListEmptyNotification(listId = DEFAULT_LIST_ID) {
   return withState((state) => {
     ensureListExists(state, listId);
     const list = state.lists[listId];
-    markListEmpty(state, list);
+    if (!list.queue.length) markListEmpty(state, list);
     return state;
   });
 }

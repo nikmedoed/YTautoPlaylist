@@ -1,8 +1,8 @@
 // Shared background service helpers. Contains mutation wrappers, add/remove/move flows, metadata lookup, playlist naming, and active-tab messaging.
 import {
   addVideos,
+  appendVideos,
   clearCurrentTab,
-  DEFAULT_LIST_ID,
   buildPresentationState,
   getPresentationState,
   getState,
@@ -33,30 +33,6 @@ function normalizeStringIdList(values) {
   );
 }
 
-function resolveAddTargetListId(state, requestedListId) {
-  const lists = state?.lists || {};
-  if (requestedListId && lists[requestedListId]) {
-    return requestedListId;
-  }
-  if (state?.currentListId && lists[state.currentListId]) {
-    return state.currentListId;
-  }
-  if (lists[DEFAULT_LIST_ID]) {
-    return DEFAULT_LIST_ID;
-  }
-  const ids = Object.keys(lists);
-  return ids.length ? ids[0] : DEFAULT_LIST_ID;
-}
-
-function countAddedEntriesInQueue(nextState, listId, beforeState) {
-  const previousIds = new Set(
-    (beforeState?.lists?.[listId]?.queue || []).map((entry) => entry.id)
-  );
-  const list = nextState?.lists?.[listId];
-  return (list?.queue || []).filter((entry) => !previousIds.has(entry.id))
-    .length;
-}
-
 function notifyMutationState(state) {
   notifyState(state).catch((err) => {
     console.error("State notification failed", err);
@@ -70,12 +46,15 @@ function dispatchMutationNotifications() {
 }
 
 export async function applyMutation(mutator, options = {}) {
+  return publishMutation(await mutator(), options);
+}
+
+function publishMutation(result, options) {
   const {
     notify = true,
     dispatch = false,
     ensureDefault = false,
   } = options;
-  const result = await mutator();
   if (notify) {
     notifyMutationState(result);
   }
@@ -124,19 +103,17 @@ export async function handleAddByIds(message) {
       added: 0,
     };
   }
-  const beforeState = await getState();
-  const requestedListId = message?.listId || null;
-  const targetListId = resolveAddTargetListId(beforeState, requestedListId);
+  const targetListId = message?.listId || (await getState()).currentListId;
 
   const entries = await fetchVideoEntries(uniqueIds);
   const fetchedIds = new Set(entries.map((entry) => entry?.id).filter(Boolean));
   const missing = uniqueIds.filter((id) => !fetchedIds.has(id)).length;
-  const afterState = await applyMutation(() => addVideos(entries, targetListId), {
+  const { state: updated, added } = await appendVideos(entries, targetListId);
+  publishMutation(updated, {
     dispatch: true,
     ensureDefault: Boolean(message?.ensureDefault),
   });
   const state = await getPresentationState();
-  const added = countAddedEntriesInQueue(afterState, targetListId, beforeState);
   return {
     state,
     requested: uniqueIds.length,
@@ -157,7 +134,7 @@ export async function handleRemoveVideos(videoIds, listId = null) {
   );
 }
 
-export async function handleMoveVideos(videoIds, targetListId) {
+export async function handleMoveVideos(videoIds, targetListId, sourceListId) {
   if (!targetListId) {
     return getPresentationState();
   }
@@ -166,7 +143,7 @@ export async function handleMoveVideos(videoIds, targetListId) {
     return getPresentationState();
   }
   return mutateAndPresent(
-    () => moveVideosToList(ids, targetListId),
+    () => moveVideosToList(ids, targetListId, sourceListId),
     { dispatch: true, ensureDefault: true }
   );
 }

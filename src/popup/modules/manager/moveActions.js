@@ -31,19 +31,13 @@ export function createManagerMoveActions({
         "info"
       );
       try {
-        if (videoIds.length === 1) {
-          await sendMessage("playlist:moveVideo", {
-            videoId: videoIds[0],
-            targetListId,
-          });
-          setStatus("Видео перенесено", "success", 2500);
-        } else {
-          await sendMessage("playlist:moveVideos", {
-            videoIds,
-            targetListId,
-          });
-          setStatus(`Перенесено ${videoIds.length} видео`, "success", 2500);
-        }
+        const result = await sendMessage("playlist:moveVideos", {
+          videoIds,
+          sourceListId: context.sourceListId,
+          targetListId,
+        });
+        if (result?.error) throw new Error(result.error);
+        setStatus(isBulk ? `Перенесено ${videoIds.length} видео` : "Видео перенесено", "success", 2500);
         await loadState();
         if (isBulk) clearSelection();
       } catch (err) {

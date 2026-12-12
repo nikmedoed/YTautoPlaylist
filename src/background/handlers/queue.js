@@ -5,7 +5,6 @@ import {
   getState,
   HISTORY_LIMIT,
   moveAllVideos,
-  moveVideoToList,
   postponeVideo,
   postponeVideos,
   reorderQueue,
@@ -171,14 +170,11 @@ export const queueHandlers = {
     if (!message?.videoId || !message?.targetListId) {
       return getPresentationState();
     }
-    return mutateAndPresent(
-      () => moveVideoToList(message.videoId, message.targetListId),
-      { dispatch: true, ensureDefault: true }
-    );
+    return handleMoveVideos([message.videoId], message.targetListId, message.sourceListId);
   },
 
   async "playlist:moveVideos"(message) {
-    return handleMoveVideos(message?.videoIds, message?.targetListId);
+    return handleMoveVideos(message?.videoIds, message?.targetListId, message?.sourceListId);
   },
 
   async "playlist:moveAll"(message) {

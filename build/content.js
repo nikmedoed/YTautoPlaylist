@@ -569,10 +569,62 @@
     return new Promise((resolve) => window.setTimeout(resolve, ms));
   }
 
+  // src/content/styles/inline-move-menu.js
+  function getInlineMoveMenuStyles() {
+    return `
+  .yta-inline-move-menu {
+    position: fixed;
+    z-index: 2147483647;
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    background: rgba(17, 17, 17, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 12px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.4);
+    color: #f5f5f5;
+    max-width: min(280px, calc(100% - 32px));
+    box-sizing: border-box;
+  }
+  .yta-inline-move-menu[data-visible="1"] {
+    display: flex;
+  }
+  .yta-inline-move-menu__message {
+    font-size: 12.5px;
+    line-height: 1.35;
+    opacity: 0.85;
+  }
+  .yta-inline-move-menu__buttons {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .yta-inline-move-menu__buttons[data-empty="1"] {
+    display: none;
+  }
+  .yta-inline-move-menu__option {
+    border: none;
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    background: rgba(229, 57, 53, 0.95);
+    color: #fff;
+    cursor: pointer;
+    transition: background 0.2s ease, transform 0.15s ease;
+    text-align: left;
+  }
+  .yta-inline-move-menu__option:hover {
+    background: rgba(244, 81, 58, 0.98);
+    transform: translateY(-1px);
+  }
+  `;
+  }
+
   // src/content/styles/inline-queue-items.js
   function getInlineQueueItemStyles() {
     return `
-  }
   .yta-inline-queue__list {
     overflow-anchor: none;
     list-style: none;
@@ -935,53 +987,6 @@
     color: var(--yt-spec-text-primary, #fff);
     text-decoration: underline;
   }
-  .yta-inline-move-menu {
-    position: fixed;
-    z-index: 2147483647;
-    display: none;
-    flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-    background: rgba(17, 17, 17, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 12px;
-    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.4);
-    color: #f5f5f5;
-    max-width: min(280px, calc(100% - 32px));
-    box-sizing: border-box;
-  }
-  .yta-inline-move-menu[data-visible="1"] {
-    display: flex;
-  }
-  .yta-inline-move-menu__message {
-    font-size: 12.5px;
-    line-height: 1.35;
-    opacity: 0.85;
-  }
-  .yta-inline-move-menu__buttons {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .yta-inline-move-menu__buttons[data-empty="1"] {
-    display: none;
-  }
-  .yta-inline-move-menu__option {
-    border: none;
-    border-radius: 8px;
-    padding: 9px 12px;
-    font-size: 13px;
-    font-weight: 600;
-    background: rgba(229, 57, 53, 0.95);
-    color: #fff;
-    cursor: pointer;
-    transition: background 0.2s ease, transform 0.15s ease;
-    text-align: left;
-  }
-  .yta-inline-move-menu__option:hover {
-    background: rgba(244, 81, 58, 0.98);
-    transform: translateY(-1px);
-  }
   `;
   }
 
@@ -1107,6 +1112,7 @@
   }
   .yta-inline-queue[data-empty="1"] .yta-inline-queue__list {
     display: none;
+  }
   `;
   }
 
@@ -1737,9 +1743,33 @@
   ${getPlaybackStyles()}
   ${getInlineQueueShellStyles()}
   ${getInlineQueueItemStyles()}
+  ${getInlineMoveMenuStyles()}
   ${getInlineQueueCompactStyles()}
   ${getPageActionStyles()}`;
     document.head.appendChild(style);
+  }
+
+  // src/content/playback/reportVideoEnd.js
+  async function reportVideoEnd(send, isCurrent) {
+    for (const delay2 of [0, 350, 1200]) {
+      if (delay2) await new Promise((resolve) => setTimeout(resolve, delay2));
+      if (!isCurrent()) return null;
+      let timer;
+      try {
+        const response = await Promise.race([
+          send(),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), 5e3);
+          })
+        ]);
+        if (response && !response.error) return response;
+      } catch (error) {
+        console.debug("Video end report failed", error);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return null;
   }
 
   // src/content/video-cards/targets.js
@@ -2108,6 +2138,7 @@
 
   // src/addResultMessages.js
   function normalizeAddResponse(response) {
+    if (response?.error) throw new Error(response.error);
     if (!response || typeof response !== "object") {
       return { state: null, requested: null, missing: 0, added: 0 };
     }
@@ -2768,13 +2799,15 @@
   }
   async function addVideoIds(videoIds, options = {}) {
     const {
+      listId = inlinePlaylistState.currentListId,
       scopeLabel = "",
       alreadyMessage = "",
       fallbackRequested = Array.isArray(videoIds) ? videoIds.length : null
     } = options;
     const safeIds = Array.isArray(videoIds) ? videoIds : [];
     const payload = {
-      videoIds: safeIds
+      videoIds: safeIds,
+      listId
     };
     const response = await sendMessage("playlist:addByIds", payload);
     const { state: presentation, requested, missing, added } = normalizeAddResponse(
@@ -2867,6 +2900,7 @@
     ensurePageActions();
     if (pageActions.addAll) pageActions.addAll.disabled = true;
     pageActions.cancelRequested = false;
+    const listId = inlinePlaylistState.currentListId;
     const controller = new AbortController();
     pageActions.collectAbort = controller;
     setCollectingAllState(true);
@@ -2902,6 +2936,7 @@
       }
       pageActions.collectAbort = null;
       const { summary } = await addVideoIds(uniqueIds, {
+        listId,
         scopeLabel: aborted ? "\u043D\u0430\u0439\u0434\u0435\u043D\u043D\u044B\u0435 \u0432\u0438\u0434\u0435\u043E" : "\u0432\u0438\u0434\u0435\u043E \u043D\u0430 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435",
         fallbackRequested: uniqueIds.length
       });
@@ -4250,7 +4285,7 @@
     if (!beginVideoEndHandling(videoId)) {
       return;
     }
-    sendMessage(
+    reportVideoEnd(() => sendMessage(
       "player:videoEnded",
       { videoId },
       {
@@ -4261,9 +4296,13 @@
           return null;
         }
       }
-    ).then((resp) => {
+    ), isSamePlayback).then((resp) => {
       if (!isSamePlayback()) return;
-      if (resp?.nextVideoId) navigateToVideoId(resp.nextVideoId);
+      if (!resp || resp.error) {
+        resetVideoEndState(videoId);
+        return;
+      }
+      if (resp.nextVideoId && !resp.navigated) navigateToVideoId(resp.nextVideoId);
       const result = handlePlaybackAdvanceResponse(resp, {
         origin: "auto",
         sourceVideoId: videoId
@@ -5200,12 +5239,13 @@
     if (!targetListId) {
       return;
     }
-    const videoId = inlineMoveMenu.videoId;
+    const { videoId, listId: sourceListId } = inlineMoveMenu;
     hideInlineMoveMenu();
     if (!videoId) {
       return;
     }
-    sendMessage("playlist:moveVideo", { videoId, targetListId }).then((state2) => {
+    sendMessage("playlist:moveVideo", { videoId, sourceListId, targetListId }).then((state2) => {
+      if (state2?.error) throw new Error(state2.error);
       if (state2 && typeof state2 === "object") {
         inlineMoveMenuContext.updateInlinePlaylistState?.(state2);
       }
@@ -5287,6 +5327,32 @@
     inlineMoveMenu.visible = true;
     positionInlineMoveMenu(menu, anchor);
     addInlineMoveMenuListeners();
+  }
+
+  // src/content/inline-queue/dropTarget.js
+  function computeDropTarget(pointerY, items, draggingEl) {
+    if (!Array.isArray(items) || !items.length) {
+      return { index: 0, element: null, before: null };
+    }
+    const pointer = Number(pointerY);
+    const resolvedPointer = Number.isFinite(pointer) ? pointer : 0;
+    let fallback = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const element = items[i];
+      if (element === draggingEl) {
+        continue;
+      }
+      const rect = element.getBoundingClientRect();
+      const before = resolvedPointer < rect.top + rect.height / 2;
+      if (before) {
+        return { index: i, element, before: true };
+      }
+      fallback = { index: i + 1, element, before: false };
+    }
+    if (fallback) {
+      return fallback;
+    }
+    return { index: 0, element: null, before: null };
   }
 
   // src/content/inline-queue/scrollFocus.js
@@ -5535,7 +5601,7 @@
     const targetItem = eventTarget instanceof Element ? eventTarget.closest(".video-item") : null;
     const items = Array.from(list.querySelectorAll(".video-item"));
     if (!targetItem || targetItem === inlineQueueDragState.draggingEl) {
-      const dropTarget = computeInlineQueuePointerDropTarget(pointerY, items);
+      const dropTarget = computeDropTarget(pointerY, items, inlineQueueDragState.draggingEl);
       inlineQueueDragState.dropIndex = dropTarget.index;
       if (dropTarget.element) {
         dropTarget.element.classList.add(
@@ -5654,30 +5720,6 @@
     inlineQueueDragState.draggingEl = null;
     inlineQueueDragState.pendingVideoId = null;
     inlineQueueDragState.pendingElement = null;
-  }
-  function computeInlineQueuePointerDropTarget(pointerY, items) {
-    if (!Array.isArray(items) || !items.length) {
-      return { index: 0, element: null, before: null };
-    }
-    const pointer = Number(pointerY);
-    const resolvedPointer = Number.isFinite(pointer) ? pointer : 0;
-    let fallback = null;
-    for (let i = 0; i < items.length; i += 1) {
-      const element = items[i];
-      if (element === inlineQueueDragState.draggingEl) {
-        continue;
-      }
-      const rect = element.getBoundingClientRect();
-      const before = resolvedPointer < rect.top + rect.height / 2;
-      if (before) {
-        return { index: i, element, before: true };
-      }
-      fallback = { index: i + 1, element, before: false };
-    }
-    if (fallback) {
-      return fallback;
-    }
-    return { index: 0, element: null, before: null };
   }
   function runInlineQueueAutoScroll(timestamp) {
     inlineQueueAutoScrollState.rafId = null;
@@ -6927,12 +6969,8 @@
     maybeShowPlaylistSuccessNotification(metrics, durationMs);
   }
   async function sendInlineAddRequest({ playlistId, videoId }) {
-    const payload = playlistId ? {
-      playlistId
-    } : {
-      videoIds: [videoId]
-    };
-    return playlistId ? sendMessage("playlist:addPlaylist", payload) : sendMessage("playlist:addByIds", payload);
+    const listId = inlinePlaylistState.currentListId;
+    return playlistId ? sendMessage("playlist:addPlaylist", { playlistId, listId }) : sendMessage("playlist:addByIds", { videoIds: [videoId], listId });
   }
 
   // src/content/video-cards/buttonOwnership.js

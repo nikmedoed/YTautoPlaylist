@@ -15,7 +15,7 @@ import { getManagerElements } from "./modules/manager/elements.js";
 import { createCollectionController } from "./modules/collection/index.js";
 import { createCollectionAvailabilityController } from "./modules/collection/availability.js";
 import { createPopupSyncController } from "./modules/sync/index.js";
-import { sendMessage as sendRuntimeMessage } from "./lib/runtimeMessages.js";
+import { sendMessage } from "./lib/runtimeMessages.js";
 import { setButtonLoading } from "./modules/manager/runtime.js";
 import { createRemovalGuard } from "./modules/shared/removalGuard.js";
 import { getWatchedVideoIds as getWatchedVideoIdsFromDetails, updateRemoveWatchedButton as updateRemoveWatchedButtonState } from "./modules/manager/detailHelpers.js";
@@ -233,10 +233,6 @@ async function syncManagerCollectionState(state) {
   } else {
     managerSection.updateAvailability();
   }
-}
-
-async function sendMessage(type, payload = {}) {
-  return sendRuntimeMessage(type, payload, { label: "sendMessage failed" });
 }
 
 function buildDetailsAfterRemoval(videoIds, listId) {

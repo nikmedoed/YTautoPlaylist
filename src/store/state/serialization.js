@@ -147,6 +147,7 @@ export function splitStateForStorage(state) {
     queueRemovals: state.queueRemovals,
     deletedLists: state.deletedLists,
     currentTabId: state.currentTabId,
+    pendingNotifications: state.pendingNotifications || [],
   };
 
   const autoCollect = state.autoCollect;

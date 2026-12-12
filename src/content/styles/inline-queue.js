@@ -120,5 +120,6 @@ export function getInlineQueueShellStyles() {
   }
   .yta-inline-queue[data-empty="1"] .yta-inline-queue__list {
     display: none;
+  }
   `;
 }

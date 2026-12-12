@@ -9,16 +9,7 @@ import {
 } from "./constants.js";
 import { sanitizeState } from "./sanitizers.js";
 import { deepClone } from "../../utils.js";
-import {
-  buildSyncSnapshot,
-  buildSyncState,
-  getSyncStateFingerprint,
-  hasSyncableUserData,
-  hashString,
-  normalizeSyncTimestamp,
-  storageItemBytes,
-  SYNC_FORMAT_VERSION,
-} from "./syncSnapshotCore.js";
+import { buildSyncState, normalizeSyncTimestamp } from "./syncSnapshotCore.js";
 
 export {
   buildSyncSnapshot,

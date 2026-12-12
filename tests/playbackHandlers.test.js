@@ -167,13 +167,22 @@ const ended = () => playbackHandlers['player:videoEnded'](
   { videoId: 'oldVideo001' },
   sourceTab
 );
+const getYouTubeTab = globalThis.chrome.tabs.get;
+globalThis.chrome.tabs.get = async (id) => ({
+  ...await getYouTubeTab(id),
+  pendingUrl: 'https://example.org/watch?v=oldVideo001',
+});
+assert.strictEqual((await ended()).reason, 'STALE_VIDEO_END');
+assert.strictEqual((await getState()).currentVideoId, 'oldVideo001');
+globalThis.chrome.tabs.get = getYouTubeTab;
 const results = await Promise.all([ended(), ended()]);
 assert.deepStrictEqual(results.map((result) => result.nextVideoId), ['nextVideo01', 'nextVideo01']);
 const duplicate = await ended();
 const stateAfterAdvance = await getState();
 
 assert.strictEqual(duplicate.reason, 'STALE_VIDEO_END');
-assert.deepStrictEqual(navigations, []);
+assert.deepStrictEqual(navigations, ['https://www.youtube.com/watch?v=nextVideo01']);
+assert.ok(results.every((response) => response.navigated));
 assert.strictEqual(stateAfterAdvance.currentVideoId, 'nextVideo01');
 assert.deepStrictEqual(stateAfterAdvance.history.map((entry) => entry.id), ['oldVideo001']);
 console.log('concurrent and late end events advance only the completed video');
@@ -200,8 +209,36 @@ assert.strictEqual((await finish(tabVideoId)).handled, false);
 const completed = await getState();
 assert.strictEqual(completed.currentVideoId, null);
 assert.deepStrictEqual(completed.lists.default.queue.map((entry) => entry.id), ['nextVideo01']);
-assert.strictEqual(navigations.length, 0);
+assert.deepStrictEqual(navigations, [
+  'https://www.youtube.com/watch?v=nextVideo01',
+  'https://www.youtube.com/watch?v=extraVideo1',
+]);
 const outsideQueue = await start('outside0001');
 assert.strictEqual(outsideQueue.controlled, false);
 assert.strictEqual(outsideQueue.ownsQueue, true);
 console.log('manual navigation advances from the chosen video and never wraps to a skipped entry');
+
+const { reportVideoEnd } = await import('../src/content/playback/reportVideoEnd.js');
+let attempts = 0;
+const recovered = await reportVideoEnd(() => {
+  attempts++;
+  if (attempts === 1) return null;
+  if (attempts === 2) return { error: 'temporary failure' };
+  return { handled: true, nextVideoId: 'nextVideo01' };
+}, () => true);
+assert.strictEqual(recovered.nextVideoId, 'nextVideo01');
+assert.strictEqual(attempts, 3);
+let current = true;
+await reportVideoEnd(() => {
+  attempts++;
+  current = false;
+  return null;
+}, () => current);
+assert.strictEqual(attempts, 4);
+const terminal = await reportVideoEnd(() => {
+  attempts++;
+  return { handled: false, reason: 'OTHER_TAB_OWNS_PLAYBACK' };
+}, () => true);
+assert.strictEqual(terminal.reason, 'OTHER_TAB_OWNS_PLAYBACK');
+assert.strictEqual(attempts, 5);
+console.log('video end retries transport failures only while the source is current');

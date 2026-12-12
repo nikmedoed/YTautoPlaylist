@@ -2810,6 +2810,7 @@ function createCollectionController({
 
 // src/addResultMessages.js
 function normalizeAddResponse(response) {
+  if (response?.error) throw new Error(response.error);
   if (!response || typeof response !== "object") {
     return { state: null, requested: null, missing: 0, added: 0 };
   }
@@ -2895,6 +2896,7 @@ function createAddActionsController({
     setLoading2(button, true);
     setStatus2("\u0418\u0449\u0443 \u0432\u0438\u0434\u0435\u043E...", "info");
     try {
+      const listId = getSelectedListId2() || defaultListId;
       const collect = await sendMessage2("collector:collect", { scope });
       if (collect?.error) {
         if (collect.error === "NOT_ALLOWED") {
@@ -2920,7 +2922,7 @@ function createAddActionsController({
       const uniqueRequested = Array.from(new Set(ids)).length;
       const response = await sendMessage2("playlist:addByIds", {
         videoIds: ids,
-        listId: getSelectedListId2() || defaultListId
+        listId
       });
       const { state, requested, missing, added } = normalizeAddResponse(response);
       if (!state) {
@@ -4091,8 +4093,10 @@ var moveMenu = createMoveMenu({
     try {
       const state = await sendMessage("playlist:moveVideo", {
         videoId: context.videoId,
+        sourceListId: context.sourceListId,
         targetListId
       });
+      if (state?.error) throw new Error(state.error);
       if (state) {
         renderState(state);
         setStatus("\u0412\u0438\u0434\u0435\u043E \u043F\u0435\u0440\u0435\u043D\u0435\u0441\u0435\u043D\u043E", "success", 2500);
