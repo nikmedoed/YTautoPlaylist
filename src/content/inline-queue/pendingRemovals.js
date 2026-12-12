@@ -31,6 +31,7 @@ export function finishInlineQueueRemovals(listId, videoIds) {
   videoIds.forEach((videoId) => ids.delete(videoId));
   if (!ids.size) {
     pendingRemovalIdsByList.delete(normalizedListId);
+    renderLockedListIds.delete(normalizedListId);
   }
 }
 

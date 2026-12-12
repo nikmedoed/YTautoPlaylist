@@ -23,7 +23,9 @@ export function withState(mutator) {
 }
 
 export function resolveList(state, listId, { fallback = true } = {}) {
-  if (listId && state.lists[listId]) {
+  if (listId) {
+    if (!fallback && !state.lists[listId]) return null;
+    ensureListExists(state, listId);
     return state.lists[listId];
   }
   if (!fallback) {
@@ -118,6 +120,7 @@ export function toTimestamp(value) {
 
 export function markListEmpty(state, list) {
   const notifications = ensureNotificationQueue(state);
+  if (notifications.some((note) => note.listId === list.id)) return;
   notifications.push({
     type: "listEmpty",
     listId: list.id,
@@ -253,16 +256,6 @@ export function appendDeletedHistory(state, entry, listId, options = {}) {
     });
   } catch {
     /* ignore invalid entry */
-  }
-}
-
-export function ensureDefaultRefreshFlag(state) {
-  const defaultList = state.lists[DEFAULT_LIST_ID];
-  if (!defaultList) return;
-  if (defaultList.queue.length <= 2) {
-    state.pendingDefaultRefresh = true;
-  } else {
-    state.pendingDefaultRefresh = false;
   }
 }
 

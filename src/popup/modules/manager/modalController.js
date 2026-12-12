@@ -350,6 +350,7 @@ export function createManagerModalController({
         listId: selectedListDetails.id,
         ensureDefault: false,
       });
+      if (response?.error) throw new Error(response.error);
       await loadState();
       setAddLinksResultStatus(response, ids.length);
       closeModal(addLinksModal);

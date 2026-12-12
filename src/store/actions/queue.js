@@ -13,7 +13,6 @@ import {
   appendHistory,
   appendQueueRemoval,
   bumpListRevision,
-  ensureDefaultRefreshFlag,
   findVideo,
   markListEmpty,
   rememberAutoCollectSeenIds,
@@ -22,12 +21,21 @@ import {
 } from "./core.js";
 
 export async function addVideos(entries = [], listId = null) {
+  return (await appendVideos(entries, listId)).state;
+}
+
+// Count only entries inserted by this mutation, even during concurrent edits.
+export async function appendVideos(entries, listId, { skipSeen = false } = {}) {
   if (!Array.isArray(entries) || !entries.length) {
-    return getState();
+    return { state: await getState(), added: 0 };
   }
-  return withState((state) => {
+  let added = 0;
+  const state = await withState((state) => {
     const list = resolveList(state, listId);
     const existingIds = new Set(list.queue.map((item) => item.id));
+    if (skipSeen && list.id === DEFAULT_LIST_ID) {
+      for (const id of state.autoCollect.seenIds) existingIds.add(id);
+    }
     const incoming = [];
     for (const entry of entries) {
       try {
@@ -43,6 +51,7 @@ export async function addVideos(entries = [], listId = null) {
     if (!incoming.length) {
       return state;
     }
+    added = incoming.length;
     list.queue = list.queue.concat(incoming);
     if (list.id === DEFAULT_LIST_ID) {
       rememberAutoCollectSeenIds(
@@ -54,11 +63,9 @@ export async function addVideos(entries = [], listId = null) {
     if (list.currentIndex === null && list.queue.length) {
       list.currentIndex = 0;
     }
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    }
     return state;
   });
+  return { state, added };
 }
 
 export async function removeVideos(videoIds, { listId = null } = {}) {
@@ -82,7 +89,6 @@ export async function removeVideos(videoIds, { listId = null } = {}) {
     }
     const idSet = new Set(uniqueIds);
     let removedAny = false;
-    let touchedDefault = false;
     const emptied = [];
     for (const list of targets) {
       if (!list || !Array.isArray(list.queue) || !list.queue.length) {
@@ -110,17 +116,12 @@ export async function removeVideos(videoIds, { listId = null } = {}) {
         continue;
       }
       bumpListRevision(list);
-      if (list.id === DEFAULT_LIST_ID) {
-        touchedDefault = true;
-      } else if (!list.queue.length) {
+      if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {
         emptied.push(list);
       }
     }
     if (!removedAny) {
       return state;
-    }
-    if (touchedDefault) {
-      ensureDefaultRefreshFlag(state);
     }
     emptied.forEach((list) => {
       markListEmpty(state, list);
@@ -141,7 +142,7 @@ async function recordWatchedVideo(videoId, listId, playbackTabId) {
     const located = findVideo(state, videoId, {
       preferListId: playbackTabId === undefined ? listId : state.currentListId,
     });
-    if (!located) {
+    if (!located || (listId && located.list.id !== listId)) {
       return state;
     }
     const { list, index } = located;
@@ -171,9 +172,7 @@ async function recordWatchedVideo(videoId, listId, playbackTabId) {
       state.currentVideoId = nextEntry?.id ?? null;
       if (nextEntry) list.currentIndex = shouldRemove ? index : index + 1;
     }
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    } else if (!list.queue.length) {
+    if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {
       markListEmpty(state, list);
     }
     if (listChanged) {
@@ -197,7 +196,7 @@ export async function finishPlaybackVideo(videoId, tabId) {
 
 function postponeVideoInState(state, videoId, listId = null) {
   const located = findVideo(state, videoId, { preferListId: listId });
-  if (!located) {
+  if (!located || (listId && located.list.id !== listId)) {
     return state;
   }
   const { list, index } = located;
@@ -259,7 +258,7 @@ export async function getNextQueueEntry(stateInput = null) {
 }
 
 export async function reorderQueue(videoId, targetIndex, listId = null) {
-  if (!videoId || typeof targetIndex !== "number") {
+  if (!videoId || !Number.isInteger(targetIndex)) {
     return getState();
   }
   return withState((state) => {
@@ -282,9 +281,10 @@ export async function reorderQueue(videoId, targetIndex, listId = null) {
   });
 }
 
-function moveVideoInState(state, videoId, targetListId) {
+function moveVideoInState(state, videoId, targetListId, sourceListId) {
   ensureListExists(state, targetListId);
-  const located = findVideo(state, videoId);
+  const located = findVideo(state, videoId, { preferListId: sourceListId });
+  if (sourceListId && located?.list.id !== sourceListId) return false;
   if (!located) return false;
   const { list, index } = located;
   if (list.id === targetListId) return false;
@@ -293,9 +293,7 @@ function moveVideoInState(state, videoId, targetListId) {
   appendQueueRemoval(state, entry, list.id, { removedAt: movedAt });
   adjustIndexAfterRemoval(list, index);
   bumpListRevision(list);
-  if (list.id === DEFAULT_LIST_ID) {
-    ensureDefaultRefreshFlag(state);
-  } else if (!list.queue.length) {
+  if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {
     markListEmpty(state, list);
   }
   const target = state.lists[targetListId];
@@ -313,32 +311,25 @@ function moveVideoInState(state, videoId, targetListId) {
   if (target.currentIndex === null) {
     target.currentIndex = 0;
   }
-  if (target.id === DEFAULT_LIST_ID) {
-    ensureDefaultRefreshFlag(state);
-  }
   if (state.currentListId === list.id && state.currentVideoId === videoId) {
     state.currentVideoId = null;
   }
   return true;
 }
 
-export async function moveVideoToList(videoId, targetListId) {
-  if (!videoId || !targetListId) return getState();
-  return withState((state) => {
-    moveVideoInState(state, videoId, targetListId);
-    return state;
-  });
+export function moveVideoToList(videoId, targetListId, sourceListId = null) {
+  return moveVideosToList([videoId], targetListId, sourceListId);
 }
 
 // Moves several videos in one state transaction instead of reloading and
 // persisting chrome.storage once per id.
-export async function moveVideosToList(videoIds, targetListId) {
+export async function moveVideosToList(videoIds, targetListId, sourceListId = null) {
   const ids = Array.isArray(videoIds) ? videoIds : [videoIds];
   if (!ids.length || !targetListId) return getState();
   return withState((state) => {
     for (const videoId of ids) {
       if (typeof videoId === "string" && videoId) {
-        moveVideoInState(state, videoId, targetListId);
+        moveVideoInState(state, videoId, targetListId, sourceListId);
       }
     }
     return state;

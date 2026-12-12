@@ -78,8 +78,10 @@ const moveMenu = createMoveMenu({
     try {
       const state = await sendMessage("playlist:moveVideo", {
         videoId: context.videoId,
+        sourceListId: context.sourceListId,
         targetListId,
       });
+      if (state?.error) throw new Error(state.error);
       if (state) {
         renderState(state);
         setStatus("Видео перенесено", "success", 2500);

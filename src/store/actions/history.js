@@ -3,7 +3,6 @@ import { sanitizeEntry, DEFAULT_LIST_ID } from "../state/index.js";
 import {
   adjustIndexAfterRemoval,
   bumpListRevision,
-  ensureDefaultRefreshFlag,
   ensureDeletedHistory,
   rememberAutoCollectSeenIds,
   resolveList,
@@ -48,9 +47,6 @@ export async function playHistoryEntry(position = 0, options = {}) {
     state.currentListId = list.id;
     state.currentVideoId = revived.id;
     bumpListRevision(list);
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    }
     return state;
   });
 }
@@ -82,9 +78,6 @@ export async function restoreDeletedEntry(position = 0) {
     bumpListRevision(list);
     if (list.currentIndex === null) {
       list.currentIndex = 0;
-    }
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
     }
     return state;
   });

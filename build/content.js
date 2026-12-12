@@ -542,9 +542,9 @@
       return;
     }
     window.__ytaRuntimeInvalidationGuardInstalled = true;
-    window.addEventListener("unhandledrejection", (event2) => {
-      if (isRecoverableRuntimeError(event2.reason)) {
-        event2.preventDefault();
+    window.addEventListener("unhandledrejection", (event) => {
+      if (isRecoverableRuntimeError(event.reason)) {
+        event.preventDefault();
       }
     });
   }
@@ -569,10 +569,62 @@
     return new Promise((resolve) => window.setTimeout(resolve, ms));
   }
 
+  // src/content/styles/inline-move-menu.js
+  function getInlineMoveMenuStyles() {
+    return `
+  .yta-inline-move-menu {
+    position: fixed;
+    z-index: 2147483647;
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    background: rgba(17, 17, 17, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 12px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.4);
+    color: #f5f5f5;
+    max-width: min(280px, calc(100% - 32px));
+    box-sizing: border-box;
+  }
+  .yta-inline-move-menu[data-visible="1"] {
+    display: flex;
+  }
+  .yta-inline-move-menu__message {
+    font-size: 12.5px;
+    line-height: 1.35;
+    opacity: 0.85;
+  }
+  .yta-inline-move-menu__buttons {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .yta-inline-move-menu__buttons[data-empty="1"] {
+    display: none;
+  }
+  .yta-inline-move-menu__option {
+    border: none;
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    background: rgba(229, 57, 53, 0.95);
+    color: #fff;
+    cursor: pointer;
+    transition: background 0.2s ease, transform 0.15s ease;
+    text-align: left;
+  }
+  .yta-inline-move-menu__option:hover {
+    background: rgba(244, 81, 58, 0.98);
+    transform: translateY(-1px);
+  }
+  `;
+  }
+
   // src/content/styles/inline-queue-items.js
   function getInlineQueueItemStyles() {
     return `
-  }
   .yta-inline-queue__list {
     overflow-anchor: none;
     list-style: none;
@@ -935,53 +987,6 @@
     color: var(--yt-spec-text-primary, #fff);
     text-decoration: underline;
   }
-  .yta-inline-move-menu {
-    position: fixed;
-    z-index: 2147483647;
-    display: none;
-    flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-    background: rgba(17, 17, 17, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 12px;
-    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.4);
-    color: #f5f5f5;
-    max-width: min(280px, calc(100% - 32px));
-    box-sizing: border-box;
-  }
-  .yta-inline-move-menu[data-visible="1"] {
-    display: flex;
-  }
-  .yta-inline-move-menu__message {
-    font-size: 12.5px;
-    line-height: 1.35;
-    opacity: 0.85;
-  }
-  .yta-inline-move-menu__buttons {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .yta-inline-move-menu__buttons[data-empty="1"] {
-    display: none;
-  }
-  .yta-inline-move-menu__option {
-    border: none;
-    border-radius: 8px;
-    padding: 9px 12px;
-    font-size: 13px;
-    font-weight: 600;
-    background: rgba(229, 57, 53, 0.95);
-    color: #fff;
-    cursor: pointer;
-    transition: background 0.2s ease, transform 0.15s ease;
-    text-align: left;
-  }
-  .yta-inline-move-menu__option:hover {
-    background: rgba(244, 81, 58, 0.98);
-    transform: translateY(-1px);
-  }
   `;
   }
 
@@ -1107,6 +1112,7 @@
   }
   .yta-inline-queue[data-empty="1"] .yta-inline-queue__list {
     display: none;
+  }
   `;
   }
 
@@ -1737,9 +1743,33 @@
   ${getPlaybackStyles()}
   ${getInlineQueueShellStyles()}
   ${getInlineQueueItemStyles()}
+  ${getInlineMoveMenuStyles()}
   ${getInlineQueueCompactStyles()}
   ${getPageActionStyles()}`;
     document.head.appendChild(style);
+  }
+
+  // src/content/playback/reportVideoEnd.js
+  async function reportVideoEnd(send, isCurrent) {
+    for (const delay2 of [0, 350, 1200]) {
+      if (delay2) await new Promise((resolve) => setTimeout(resolve, delay2));
+      if (!isCurrent()) return null;
+      let timer;
+      try {
+        const response = await Promise.race([
+          send(),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), 5e3);
+          })
+        ]);
+        if (response && !response.error) return response;
+      } catch (error) {
+        console.debug("Video end report failed", error);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return null;
   }
 
   // src/content/video-cards/targets.js
@@ -2108,6 +2138,7 @@
 
   // src/addResultMessages.js
   function normalizeAddResponse(response) {
+    if (response?.error) throw new Error(response.error);
     if (!response || typeof response !== "object") {
       return { state: null, requested: null, missing: 0, added: 0 };
     }
@@ -2203,9 +2234,9 @@
       fallback.textContent = "YT";
       button.appendChild(fallback);
     }
-    button.addEventListener("click", (event2) => {
-      event2.preventDefault();
-      event2.stopPropagation();
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
       onToggle();
     });
     return button;
@@ -2215,8 +2246,8 @@
     button.type = "button";
     button.className = "yta-page-actions__action";
     button.textContent = label;
-    button.addEventListener("click", (event2) => {
-      event2.preventDefault();
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
       handler();
     });
     return button;
@@ -2227,8 +2258,8 @@
     button.className = "yta-page-actions__stop";
     button.textContent = "\u0421\u0442\u043E\u043F";
     button.hidden = true;
-    button.addEventListener("click", (event2) => {
-      event2.preventDefault();
+    button.addEventListener("click", (event) => {
+      event.preventDefault();
       onCancel();
     });
     return button;
@@ -2408,8 +2439,8 @@
       }
       scheduleCollapsePageActions2(DEFAULT_COLLAPSE_DELAY);
     }
-    function handleContainerFocusOut(event2) {
-      if (pageActions2.container && event2.relatedTarget && pageActions2.container.contains(event2.relatedTarget)) {
+    function handleContainerFocusOut(event) {
+      if (pageActions2.container && event.relatedTarget && pageActions2.container.contains(event.relatedTarget)) {
         return;
       }
       scheduleCollapsePageActions2(DEFAULT_COLLAPSE_DELAY);
@@ -2768,13 +2799,15 @@
   }
   async function addVideoIds(videoIds, options = {}) {
     const {
+      listId = inlinePlaylistState.currentListId,
       scopeLabel = "",
       alreadyMessage = "",
       fallbackRequested = Array.isArray(videoIds) ? videoIds.length : null
     } = options;
     const safeIds = Array.isArray(videoIds) ? videoIds : [];
     const payload = {
-      videoIds: safeIds
+      videoIds: safeIds,
+      listId
     };
     const response = await sendMessage("playlist:addByIds", payload);
     const { state: presentation, requested, missing, added } = normalizeAddResponse(
@@ -2867,6 +2900,7 @@
     ensurePageActions();
     if (pageActions.addAll) pageActions.addAll.disabled = true;
     pageActions.cancelRequested = false;
+    const listId = inlinePlaylistState.currentListId;
     const controller = new AbortController();
     pageActions.collectAbort = controller;
     setCollectingAllState(true);
@@ -2902,6 +2936,7 @@
       }
       pageActions.collectAbort = null;
       const { summary } = await addVideoIds(uniqueIds, {
+        listId,
         scopeLabel: aborted ? "\u043D\u0430\u0439\u0434\u0435\u043D\u043D\u044B\u0435 \u0432\u0438\u0434\u0435\u043E" : "\u0432\u0438\u0434\u0435\u043E \u043D\u0430 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0435",
         fallbackRequested: uniqueIds.length
       });
@@ -2971,8 +3006,8 @@
     return document.querySelector("video.html5-main-video") || document.querySelector("video");
   }
   function bindAddCurrentButton(addCurrentBtn, context) {
-    addCurrentBtn.addEventListener("click", (event2) => {
-      event2.preventDefault();
+    addCurrentBtn.addEventListener("click", (event) => {
+      event.preventDefault();
       if (addCurrentBtn.disabled || addCurrentBtn.dataset.loading === "1") {
         return;
       }
@@ -3009,8 +3044,8 @@
     startBtn.textContent = "\u25B6 \u041F\u043B\u0435\u0439\u043B\u0438\u0441\u0442";
     startBtn.title = "\u0417\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u044C \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442";
     startBtn.setAttribute("aria-label", "\u0417\u0430\u043F\u0443\u0441\u0442\u0438\u0442\u044C \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442");
-    startBtn.addEventListener("click", (event2) => {
-      event2.preventDefault();
+    startBtn.addEventListener("click", (event) => {
+      event.preventDefault();
       context.requestStartPlayback?.();
     });
     const addCurrentBtn = document.createElement("button");
@@ -3038,8 +3073,8 @@
     const postponeLabel = document.createElement("span");
     postponeLabel.textContent = "\u041E\u0442\u043B\u043E\u0436\u0438\u0442\u044C";
     postponeBtn.append(postponeIcon, postponeLabel);
-    postponeBtn.addEventListener("click", (event2) => {
-      event2.preventDefault();
+    postponeBtn.addEventListener("click", (event) => {
+      event.preventDefault();
       context.requestPostpone?.();
     });
     const prevBtn = document.createElement("button");
@@ -3048,8 +3083,8 @@
     prevBtn.textContent = "\u23EE";
     prevBtn.title = "\u041F\u0440\u0435\u0434\u044B\u0434\u0443\u0449\u0435\u0435";
     prevBtn.setAttribute("aria-label", "\u041F\u0440\u0435\u0434\u044B\u0434\u0443\u0449\u0435\u0435 \u0432\u0438\u0434\u0435\u043E");
-    prevBtn.addEventListener("click", (event2) => {
-      event2.preventDefault();
+    prevBtn.addEventListener("click", (event) => {
+      event.preventDefault();
       context.requestPrevious?.();
     });
     const nextBtn = document.createElement("button");
@@ -3058,8 +3093,8 @@
     nextBtn.textContent = "\u23ED";
     nextBtn.title = "\u0421\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0435";
     nextBtn.setAttribute("aria-label", "\u0421\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0435 \u0432\u0438\u0434\u0435\u043E");
-    nextBtn.addEventListener("click", (event2) => {
-      event2.preventDefault();
+    nextBtn.addEventListener("click", (event) => {
+      event.preventDefault();
       context.requestNext?.();
     });
     topRow.append(addCurrentBtn);
@@ -3453,12 +3488,12 @@
     if (playerErrorEventsBound) {
       return;
     }
-    const errorListener = (event2) => {
-      if (!event2) return;
-      handleVideoUnavailable(event2.detail || event2, context);
+    const errorListener = (event) => {
+      if (!event) return;
+      handleVideoUnavailable(event.detail || event, context);
     };
-    const pageDataListener = (event2) => {
-      const detail = event2?.detail;
+    const pageDataListener = (event) => {
+      const detail = event?.detail;
       if (!detail) {
         return;
       }
@@ -4219,8 +4254,8 @@
       maybeShowQueueEndAnnouncement(videoId);
     });
   }
-  function handleVideoError(event2) {
-    const mediaError = event2?.target?.error;
+  function handleVideoError(event) {
+    const mediaError = event?.target?.error;
     if (mediaError && typeof mediaError === "object") {
       const detail = {};
       if (typeof mediaError.message === "string") {
@@ -4232,11 +4267,11 @@
       handleVideoUnavailable2(detail);
       return;
     }
-    if (event2?.detail) {
-      handleVideoUnavailable2(event2.detail);
+    if (event?.detail) {
+      handleVideoUnavailable2(event.detail);
       return;
     }
-    handleVideoUnavailable2(event2 || {});
+    handleVideoUnavailable2(event || {});
   }
   function handleVideoPaused() {
     resetVideoEndFallbackMatch();
@@ -4250,7 +4285,7 @@
     if (!beginVideoEndHandling(videoId)) {
       return;
     }
-    sendMessage(
+    reportVideoEnd(() => sendMessage(
       "player:videoEnded",
       { videoId },
       {
@@ -4261,9 +4296,13 @@
           return null;
         }
       }
-    ).then((resp) => {
+    ), isSamePlayback).then((resp) => {
       if (!isSamePlayback()) return;
-      if (resp?.nextVideoId) navigateToVideoId(resp.nextVideoId);
+      if (!resp || resp.error) {
+        resetVideoEndState(videoId);
+        return;
+      }
+      if (resp.nextVideoId && !resp.navigated) navigateToVideoId(resp.nextVideoId);
       const result = handlePlaybackAdvanceResponse(resp, {
         origin: "auto",
         sourceVideoId: videoId
@@ -4514,6 +4553,7 @@
     videoIds.forEach((videoId) => ids.delete(videoId));
     if (!ids.size) {
       pendingRemovalIdsByList.delete(normalizedListId);
+      renderLockedListIds.delete(normalizedListId);
     }
   }
   function filterPendingInlineQueueRemovals(entries, listId) {
@@ -5044,18 +5084,18 @@
       console.warn("Failed to copy video link", err);
     });
   }
-  function handleInlineQueueListClick(event2, context = {}) {
-    const copyLinkBtn = event2.target.closest(".video-copy-link");
+  function handleInlineQueueListClick(event, context = {}) {
+    const copyLinkBtn = event.target.closest(".video-copy-link");
     if (copyLinkBtn) {
-      event2.preventDefault();
-      event2.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       copyInlineQueueVideoLink(copyLinkBtn);
       return;
     }
-    const quickFilterBtn = event2.target.closest(".video-quick-filter");
+    const quickFilterBtn = event.target.closest(".video-quick-filter");
     if (quickFilterBtn) {
-      event2.preventDefault();
-      event2.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       const videoItem2 = quickFilterBtn.closest(".video-item");
       const videoId = quickFilterBtn.dataset.videoId || videoItem2?.dataset.videoId || "";
       if (videoId) {
@@ -5063,48 +5103,48 @@
       }
       return;
     }
-    const removeBtn = event2.target.closest(".video-remove");
+    const removeBtn = event.target.closest(".video-remove");
     if (removeBtn) {
-      event2.preventDefault();
-      event2.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       handleInlineQueueRemove(removeBtn, context);
       return;
     }
-    const postponeBtn = event2.target.closest(".video-postpone");
+    const postponeBtn = event.target.closest(".video-postpone");
     if (postponeBtn) {
-      event2.preventDefault();
-      event2.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       handleInlineQueuePostpone(postponeBtn, context);
       return;
     }
-    const moveBtn = event2.target.closest(".video-move");
+    const moveBtn = event.target.closest(".video-move");
     if (moveBtn) {
-      event2.preventDefault();
-      event2.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       handleInlineQueueMove(moveBtn, context);
       return;
     }
-    if (event2.target.closest(".video-handle")) {
+    if (event.target.closest(".video-handle")) {
       return;
     }
-    const videoItem = event2.target.closest(".video-item");
+    const videoItem = event.target.closest(".video-item");
     if (!videoItem) {
       return;
     }
-    event2.preventDefault();
+    event.preventDefault();
     context.hideInlineMoveMenu?.();
     activateInlineQueueItem(videoItem);
   }
-  function handleInlineQueueListKeyDown(event2, context = {}) {
-    if (event2.defaultPrevented) {
+  function handleInlineQueueListKeyDown(event, context = {}) {
+    if (event.defaultPrevented) {
       return;
     }
-    const videoItem = event2.target.closest(".video-item");
+    const videoItem = event.target.closest(".video-item");
     if (!videoItem) {
       return;
     }
-    if (event2.key === "Enter" || event2.key === " ") {
-      event2.preventDefault();
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
       context.hideInlineMoveMenu?.();
       activateInlineQueueItem(videoItem);
     }
@@ -5170,42 +5210,43 @@
     inlineMoveMenu.anchor = null;
     removeInlineMoveMenuListeners();
   }
-  function handleInlineMoveMenuPointerDown(event2) {
+  function handleInlineMoveMenuPointerDown(event) {
     if (!inlineMoveMenu.visible || !inlineMoveMenu.container) {
       return;
     }
-    if (inlineMoveMenu.container.contains(event2.target)) {
+    if (inlineMoveMenu.container.contains(event.target)) {
       return;
     }
-    if (inlineMoveMenu.anchor && inlineMoveMenu.anchor instanceof HTMLElement && inlineMoveMenu.anchor.contains(event2.target)) {
+    if (inlineMoveMenu.anchor && inlineMoveMenu.anchor instanceof HTMLElement && inlineMoveMenu.anchor.contains(event.target)) {
       return;
     }
     hideInlineMoveMenu();
   }
-  function handleInlineMoveMenuKeyDown(event2) {
-    if (event2.key === "Escape") {
+  function handleInlineMoveMenuKeyDown(event) {
+    if (event.key === "Escape") {
       hideInlineMoveMenu();
     }
   }
   function handleInlineMoveMenuScroll() {
     hideInlineMoveMenu();
   }
-  function handleInlineMoveMenuClick(event2) {
-    const button = event2.target.closest("button[data-target-list]");
+  function handleInlineMoveMenuClick(event) {
+    const button = event.target.closest("button[data-target-list]");
     if (!button) {
       return;
     }
-    event2.preventDefault();
+    event.preventDefault();
     const targetListId = button.dataset.targetList;
     if (!targetListId) {
       return;
     }
-    const videoId = inlineMoveMenu.videoId;
+    const { videoId, listId: sourceListId } = inlineMoveMenu;
     hideInlineMoveMenu();
     if (!videoId) {
       return;
     }
-    sendMessage("playlist:moveVideo", { videoId, targetListId }).then((state2) => {
+    sendMessage("playlist:moveVideo", { videoId, sourceListId, targetListId }).then((state2) => {
+      if (state2?.error) throw new Error(state2.error);
       if (state2 && typeof state2 === "object") {
         inlineMoveMenuContext.updateInlinePlaylistState?.(state2);
       }
@@ -5287,6 +5328,32 @@
     inlineMoveMenu.visible = true;
     positionInlineMoveMenu(menu, anchor);
     addInlineMoveMenuListeners();
+  }
+
+  // src/content/inline-queue/dropTarget.js
+  function computeDropTarget(pointerY, items, draggingEl) {
+    if (!Array.isArray(items) || !items.length) {
+      return { index: 0, element: null, before: null };
+    }
+    const pointer = Number(pointerY);
+    const resolvedPointer = Number.isFinite(pointer) ? pointer : 0;
+    let fallback = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const element = items[i];
+      if (element === draggingEl) {
+        continue;
+      }
+      const rect = element.getBoundingClientRect();
+      const before = resolvedPointer < rect.top + rect.height / 2;
+      if (before) {
+        return { index: i, element, before: true };
+      }
+      fallback = { index: i + 1, element, before: false };
+    }
+    if (fallback) {
+      return fallback;
+    }
+    return { index: 0, element: null, before: null };
   }
 
   // src/content/inline-queue/scrollFocus.js
@@ -5431,10 +5498,10 @@
       updateInlinePlaylistState: typeof context.updateInlinePlaylistState === "function" ? context.updateInlinePlaylistState : null
     };
   }
-  function handleInlineQueueDragStart(event2) {
-    const handle = event2.target.closest(".video-handle");
+  function handleInlineQueueDragStart(event) {
+    const handle = event.target.closest(".video-handle");
     if (!handle) {
-      event2.preventDefault();
+      event.preventDefault();
       inlineQueueDragState.pendingVideoId = null;
       inlineQueueDragState.pendingElement = null;
       return;
@@ -5451,13 +5518,13 @@
       inlineQueueDragState.pendingElement = null;
     }
     if (!item) {
-      event2.preventDefault();
+      event.preventDefault();
       inlineQueueDragState.pendingVideoId = null;
       inlineQueueDragState.pendingElement = null;
       return;
     }
     if (typeof videoId !== "string" || !videoId) {
-      event2.preventDefault();
+      event.preventDefault();
       inlineQueueDragState.pendingVideoId = null;
       inlineQueueDragState.pendingElement = null;
       return;
@@ -5469,41 +5536,41 @@
     inlineQueueDragState.dropIndex = null;
     inlineQueueDragState.draggingEl = item;
     item.classList.add("dragging");
-    if (event2.dataTransfer) {
-      event2.dataTransfer.effectAllowed = "move";
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = "move";
       try {
-        event2.dataTransfer.setData("text/plain", videoId);
+        event.dataTransfer.setData("text/plain", videoId);
       } catch {
       }
       if (item !== targetItem && item instanceof HTMLElement) {
-        setInlineQueueDragImage(event2, item);
+        setInlineQueueDragImage(event, item);
       }
     }
   }
-  function setInlineQueueDragImage(event2, item) {
+  function setInlineQueueDragImage(event, item) {
     try {
       const rect = item.getBoundingClientRect();
-      const offsetX = typeof event2.clientX === "number" ? event2.clientX - rect.left : rect.width / 2;
-      const offsetY = typeof event2.clientY === "number" ? event2.clientY - rect.top : rect.height / 2;
-      event2.dataTransfer.setDragImage(item, offsetX, offsetY);
+      const offsetX = typeof event.clientX === "number" ? event.clientX - rect.left : rect.width / 2;
+      const offsetY = typeof event.clientY === "number" ? event.clientY - rect.top : rect.height / 2;
+      event.dataTransfer.setDragImage(item, offsetX, offsetY);
     } catch {
       try {
-        event2.dataTransfer.setDragImage(item, 0, 0);
+        event.dataTransfer.setDragImage(item, 0, 0);
       } catch {
       }
     }
   }
-  function handleInlineQueueHandlePointerDown(event2) {
-    if (!event2) {
+  function handleInlineQueueHandlePointerDown(event) {
+    if (!event) {
       return;
     }
-    if (event2.type === "mousedown" && typeof window.PointerEvent === "function") {
+    if (event.type === "mousedown" && typeof window.PointerEvent === "function") {
       return;
     }
-    if (typeof event2.button === "number" && event2.button !== 0) {
+    if (typeof event.button === "number" && event.button !== 0) {
       return;
     }
-    const handle = event2.currentTarget instanceof HTMLElement ? event2.currentTarget : event2.target instanceof HTMLElement ? event2.target.closest(".video-handle") : null;
+    const handle = event.currentTarget instanceof HTMLElement ? event.currentTarget : event.target instanceof HTMLElement ? event.target.closest(".video-handle") : null;
     const item = handle instanceof HTMLElement ? handle.closest(".video-item") : null;
     if (item instanceof HTMLElement && item.dataset.videoId) {
       inlineQueueDragState.pendingVideoId = item.dataset.videoId;
@@ -5513,17 +5580,17 @@
       inlineQueueDragState.pendingElement = null;
     }
   }
-  function handleInlineQueueDragOver(event2) {
+  function handleInlineQueueDragOver(event) {
     if (!inlineQueueDragState.videoId) {
       return;
     }
-    event2.preventDefault();
-    if (event2.dataTransfer) {
-      event2.dataTransfer.dropEffect = "move";
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "move";
     }
-    const pointerY = event2.clientY;
+    const pointerY = event.clientY;
     scheduleInlineQueueAutoScroll(pointerY);
-    updateInlineQueueDropTarget(event2.target, pointerY);
+    updateInlineQueueDropTarget(event.target, pointerY);
   }
   function updateInlineQueueDropTarget(eventTarget, pointerY) {
     clearInlineQueueDropIndicators();
@@ -5535,7 +5602,7 @@
     const targetItem = eventTarget instanceof Element ? eventTarget.closest(".video-item") : null;
     const items = Array.from(list.querySelectorAll(".video-item"));
     if (!targetItem || targetItem === inlineQueueDragState.draggingEl) {
-      const dropTarget = computeInlineQueuePointerDropTarget(pointerY, items);
+      const dropTarget = computeDropTarget(pointerY, items, inlineQueueDragState.draggingEl);
       inlineQueueDragState.dropIndex = dropTarget.index;
       if (dropTarget.element) {
         dropTarget.element.classList.add(
@@ -5545,16 +5612,16 @@
       return;
     }
     const rect = targetItem.getBoundingClientRect();
-    const before = event.clientY < rect.top + rect.height / 2;
+    const before = pointerY < rect.top + rect.height / 2;
     targetItem.classList.add(before ? "drop-before" : "drop-after");
     const baseIndex = items.indexOf(targetItem);
     inlineQueueDragState.dropIndex = before ? baseIndex : baseIndex + 1;
   }
-  function handleInlineQueueDrop(event2) {
+  function handleInlineQueueDrop(event) {
     if (!inlineQueueDragState.videoId) {
       return;
     }
-    event2.preventDefault();
+    event.preventDefault();
     const queueIds = Array.isArray(inlinePlaylistState.orderedVideoIds) ? inlinePlaylistState.orderedVideoIds : [];
     const videoId = inlineQueueDragState.videoId;
     const fromIndex = queueIds.indexOf(videoId);
@@ -5564,7 +5631,7 @@
     }
     let targetIndex = inlineQueueDragState.dropIndex;
     if (typeof targetIndex !== "number") {
-      targetIndex = resolveInlineQueueDropIndex(event2, queueIds.length);
+      targetIndex = resolveInlineQueueDropIndex(event, queueIds.length);
     }
     const bounded = Math.max(0, Math.min(queueIds.length, Number(targetIndex)));
     resetInlineQueueDragState();
@@ -5581,15 +5648,15 @@
     }
     reorderInlineQueueVideo(videoId, adjustedIndex);
   }
-  function resolveInlineQueueDropIndex(event2, fallbackIndex) {
-    const direct = event2.target.closest(".video-item");
+  function resolveInlineQueueDropIndex(event, fallbackIndex) {
+    const direct = event.target.closest(".video-item");
     const list = getInlineQueueList();
     if (!direct || !list) {
       return fallbackIndex;
     }
     const items = Array.from(list.querySelectorAll(".video-item"));
     const rect = direct.getBoundingClientRect();
-    const before = event2.clientY < rect.top + rect.height / 2;
+    const before = event.clientY < rect.top + rect.height / 2;
     const baseIndex = items.indexOf(direct);
     return before ? baseIndex : baseIndex + 1;
   }
@@ -5654,30 +5721,6 @@
     inlineQueueDragState.draggingEl = null;
     inlineQueueDragState.pendingVideoId = null;
     inlineQueueDragState.pendingElement = null;
-  }
-  function computeInlineQueuePointerDropTarget(pointerY, items) {
-    if (!Array.isArray(items) || !items.length) {
-      return { index: 0, element: null, before: null };
-    }
-    const pointer = Number(pointerY);
-    const resolvedPointer = Number.isFinite(pointer) ? pointer : 0;
-    let fallback = null;
-    for (let i = 0; i < items.length; i += 1) {
-      const element = items[i];
-      if (element === inlineQueueDragState.draggingEl) {
-        continue;
-      }
-      const rect = element.getBoundingClientRect();
-      const before = resolvedPointer < rect.top + rect.height / 2;
-      if (before) {
-        return { index: i, element, before: true };
-      }
-      fallback = { index: i + 1, element, before: false };
-    }
-    if (fallback) {
-      return fallback;
-    }
-    return { index: 0, element: null, before: null };
   }
   function runInlineQueueAutoScroll(timestamp) {
     inlineQueueAutoScrollState.rafId = null;
@@ -5762,11 +5805,11 @@
   function configureInlineQueueUI(handlers = {}) {
     shellHandlers = { ...shellHandlers, ...handlers };
   }
-  function handleInlineQueueTitleClick(event2) {
-    if (event2) {
-      event2.preventDefault();
+  function handleInlineQueueTitleClick(event) {
+    if (event) {
+      event.preventDefault();
     }
-    const target = event2?.currentTarget;
+    const target = event?.currentTarget;
     const listId = target?.dataset?.listId || inlinePlaylistState.currentListId || "";
     const listName = target?.dataset?.listName || inlinePlaylistState.currentListName || "";
     if (!listId) {
@@ -5774,26 +5817,26 @@
     }
     openListManager(listId, listName);
   }
-  function handleInlineQueueTitleKeyDown(event2) {
-    if (!event2) return;
-    if (event2.key === "Enter" || event2.key === " ") {
-      event2.preventDefault();
-      handleInlineQueueTitleClick(event2);
+  function handleInlineQueueTitleKeyDown(event) {
+    if (!event) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      handleInlineQueueTitleClick(event);
     }
   }
-  function handleInlineQueueProgressClick(event2) {
-    if (event2) {
-      event2.preventDefault();
-      event2.stopPropagation();
+  function handleInlineQueueProgressClick(event) {
+    if (event) {
+      event.preventDefault();
+      event.stopPropagation();
     }
     autoScrollInlineQueueToCurrentItem(parseVideoId(window.location.href));
   }
-  function handleInlineQueueProgressKeyDown(event2) {
-    if (!event2) {
+  function handleInlineQueueProgressKeyDown(event) {
+    if (!event) {
       return;
     }
-    if (event2.key === "Enter" || event2.key === " ") {
-      handleInlineQueueProgressClick(event2);
+    if (event.key === "Enter" || event.key === " ") {
+      handleInlineQueueProgressClick(event);
     }
   }
   function resetInlineQueueUIRefs() {
@@ -6507,11 +6550,11 @@
     refreshInlinePlaylistState,
     updateInlinePlaylistState
   };
-  function handleInlineQueueListClick2(event2) {
-    handleInlineQueueListClick(event2, inlineQueueItemActionContext);
+  function handleInlineQueueListClick2(event) {
+    handleInlineQueueListClick(event, inlineQueueItemActionContext);
   }
-  function handleInlineQueueListKeyDown2(event2) {
-    handleInlineQueueListKeyDown(event2, inlineQueueItemActionContext);
+  function handleInlineQueueListKeyDown2(event) {
+    handleInlineQueueListKeyDown(event, inlineQueueItemActionContext);
   }
   var updateInlineQueueUI = inlineQueueRenderer.updateInlineQueueUI;
   var inlinePlaylistStateSyncContext = {
@@ -6927,12 +6970,8 @@
     maybeShowPlaylistSuccessNotification(metrics, durationMs);
   }
   async function sendInlineAddRequest({ playlistId, videoId }) {
-    const payload = playlistId ? {
-      playlistId
-    } : {
-      videoIds: [videoId]
-    };
-    return playlistId ? sendMessage("playlist:addPlaylist", payload) : sendMessage("playlist:addByIds", payload);
+    const listId = inlinePlaylistState.currentListId;
+    return playlistId ? sendMessage("playlist:addPlaylist", { playlistId, listId }) : sendMessage("playlist:addByIds", { videoIds: [videoId], listId });
   }
 
   // src/content/video-cards/buttonOwnership.js
@@ -7201,10 +7240,10 @@
       }
       return null;
     }
-    async function handleAddButtonClick(event2, button) {
-      event2.preventDefault();
-      event2.stopPropagation();
-      event2.stopImmediatePropagation();
+    async function handleAddButtonClick(event, button) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
       const freshTarget = resolveFreshTargetForButton(button);
       if (!freshTarget) return;
       buttonOwnership.bindButtonTarget(button, freshTarget);
@@ -7251,8 +7290,8 @@
       button.className = ADD_BUTTON_CLASS;
       button.addEventListener(
         "click",
-        (event2) => {
-          void handleAddButtonClick(event2, button);
+        (event) => {
+          void handleAddButtonClick(event, button);
         },
         true
       );
@@ -7494,8 +7533,8 @@
       scheduleUiUpdate({ scan: needsScan && !document.hidden });
     });
   });
-  function resetStateForNavigation(event2 = null) {
-    const eventType = typeof event2?.type === "string" ? event2.type : "";
+  function resetStateForNavigation(event = null) {
+    const eventType = typeof event?.type === "string" ? event.type : "";
     const isNavigateStart = eventType === "yt-navigate-start";
     ytaDiagMeasure("navigation.resetStateForNavigation", () => {
       if (isNavigateStart) {
@@ -7540,22 +7579,22 @@
 
   // src/content/core/interceptors.js
   function setupControlInterceptors() {
-    window.addEventListener(MEDIA_SESSION_TRACK, (event2) => {
+    window.addEventListener(MEDIA_SESSION_TRACK, (event) => {
       const videoId = getCurrentVideoId();
       if (!state.controlsActive || !videoId || videoId !== parseVideoId(window.location.href)) return;
-      if (event2.detail === "nexttrack") {
-        event2.preventDefault();
+      if (event.detail === "nexttrack") {
+        event.preventDefault();
         requestNext2();
-      } else if (event2.detail === "previoustrack") {
-        event2.preventDefault();
+      } else if (event.detail === "previoustrack") {
+        event.preventDefault();
         requestPrevious2();
       }
     });
     document.addEventListener(
       "click",
-      (event2) => {
+      (event) => {
         if (!canHandlePlaybackActions()) return;
-        const path = event2.composedPath();
+        const path = event.composedPath();
         const hasNext = path.some(
           (node) => node?.classList && node.classList.contains("ytp-next-button")
         );
@@ -7563,14 +7602,14 @@
           (node) => node?.classList && node.classList.contains("ytp-prev-button")
         );
         if (hasNext) {
-          event2.preventDefault();
-          event2.stopPropagation();
-          event2.stopImmediatePropagation();
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
           requestNext2();
         } else if (hasPrev) {
-          event2.preventDefault();
-          event2.stopPropagation();
-          event2.stopImmediatePropagation();
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
           requestPrevious2();
         }
       },
@@ -7578,16 +7617,16 @@
     );
     document.addEventListener(
       "keydown",
-      (event2) => {
-        const code = event2.code;
-        const key = event2.key;
+      (event) => {
+        const code = event.code;
+        const key = event.key;
         const isMediaNext = code === "MediaTrackNext" || key === "MediaTrackNext";
         const isMediaPrevious = code === "MediaTrackPrevious" || key === "MediaTrackPrevious";
         if (isMediaNext || isMediaPrevious) {
           if (!canHandlePlaybackActions()) return;
-          event2.preventDefault();
-          event2.stopPropagation();
-          event2.stopImmediatePropagation();
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
           if (isMediaNext) {
             requestNext2();
           } else {
@@ -7596,13 +7635,13 @@
           return;
         }
         if (!canHandlePlaybackActions()) return;
-        if (event2.shiftKey && !event2.ctrlKey && !event2.metaKey && !event2.altKey) {
-          const lower = (event2.key || "").toLowerCase();
+        if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          const lower = (event.key || "").toLowerCase();
           if (lower === "n") {
-            event2.preventDefault();
+            event.preventDefault();
             requestNext2();
           } else if (lower === "p") {
-            event2.preventDefault();
+            event.preventDefault();
             requestPrevious2();
           }
         }
@@ -7615,53 +7654,53 @@
   var autoCollectDisplay = {
     active: false
   };
-  function formatAutoCollectProgress(event2 = {}) {
-    switch (event2.phase) {
+  function formatAutoCollectProgress(event = {}) {
+    switch (event.phase) {
       case "start":
         return "\u0418\u0449\u0443 \u043D\u043E\u0432\u044B\u0435 \u0432\u0438\u0434\u0435\u043E...";
       case "channelsLoaded":
-        return `\u041F\u043E\u0434\u043F\u0438\u0441\u043E\u043A: ${event2.channelCount || 0}, \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u043E\u0432: ${event2.playlistCount || 0}`;
+        return `\u041F\u043E\u0434\u043F\u0438\u0441\u043E\u043A: ${event.channelCount || 0}, \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442\u043E\u0432: ${event.playlistCount || 0}`;
       case "playlistFetch":
-        return `\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 ${event2.index || 0}/${event2.total || 0}`;
+        return `\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u043F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 ${event.index || 0}/${event.total || 0}`;
       case "playlistFetched":
-        return `\u041F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 ${event2.index || 0}/${event2.total || 0}: +${event2.videoCount || 0}`;
+        return `\u041F\u043B\u0435\u0439\u043B\u0438\u0441\u0442 ${event.index || 0}/${event.total || 0}: +${event.videoCount || 0}`;
       case "aggregate":
-        return `\u0421\u043E\u0431\u0440\u0430\u043D\u043E ${event2.videoCount || 0} \u0432\u0438\u0434\u0435\u043E`;
+        return `\u0421\u043E\u0431\u0440\u0430\u043D\u043E ${event.videoCount || 0} \u0432\u0438\u0434\u0435\u043E`;
       case "subscriptionsRechecked":
-        return event2.skippedUnsubscribed ? `\u041E\u0442\u043F\u0438\u0441\u0430\u043D\u043D\u044B\u0435 \u043A\u0430\u043D\u0430\u043B\u044B: -${event2.skippedUnsubscribed} \u0432\u0438\u0434\u0435\u043E` : "\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u0441\u0432\u0435\u0440\u0435\u043D\u044B";
+        return event.skippedUnsubscribed ? `\u041E\u0442\u043F\u0438\u0441\u0430\u043D\u043D\u044B\u0435 \u043A\u0430\u043D\u0430\u043B\u044B: -${event.skippedUnsubscribed} \u0432\u0438\u0434\u0435\u043E` : "\u041F\u043E\u0434\u043F\u0438\u0441\u043A\u0438 \u0441\u0432\u0435\u0440\u0435\u043D\u044B";
       case "filtering":
-        return `\u0424\u0438\u043B\u044C\u0442\u0440\u0443\u044E ${event2.videoCount || 0} \u0432\u0438\u0434\u0435\u043E`;
+        return `\u0424\u0438\u043B\u044C\u0442\u0440\u0443\u044E ${event.videoCount || 0} \u0432\u0438\u0434\u0435\u043E`;
       case "filterProgress": {
-        const processed = Number(event2.processed) || 0;
-        const total = Number(event2.total) || processed;
+        const processed = Number(event.processed) || 0;
+        const total = Number(event.total) || processed;
         return `\u0424\u0438\u043B\u044C\u0442\u0440\u0443\u044E ${processed}/${total}`;
       }
       case "filterStats": {
-        const totals = event2.totals || {};
-        const total = Number(event2.total) || Number(event2.initialCount) || 0;
-        const passed = totals.passed || event2.videoCount || 0;
+        const totals = event.totals || {};
+        const total = Number(event.total) || Number(event.initialCount) || 0;
+        const passed = totals.passed || event.videoCount || 0;
         return total ? `\u041F\u043E\u0441\u043B\u0435 \u0444\u0438\u043B\u044C\u0442\u0440\u0430 ${passed}/${total}` : `\u041F\u043E\u0441\u043B\u0435 \u0444\u0438\u043B\u044C\u0442\u0440\u0430 ${passed}`;
       }
       case "filtered":
-        return `\u041F\u043E\u0441\u043B\u0435 \u0444\u0438\u043B\u044C\u0442\u0440\u0430 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${event2.videoCount || 0}`;
+        return `\u041F\u043E\u0441\u043B\u0435 \u0444\u0438\u043B\u044C\u0442\u0440\u0430 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ${event.videoCount || 0}`;
       case "readyToAdd":
-        return event2.skippedExisting ? `\u0413\u043E\u0442\u043E\u0432\u043E \u043A \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u0438\u044E ${event2.videoCount || 0} \u0432\u0438\u0434\u0435\u043E (\u0443\u0436\u0435 \u0432 \u043E\u0447\u0435\u0440\u0435\u0434\u0438 ${event2.skippedExisting})` : `\u0413\u043E\u0442\u043E\u0432\u043E \u043A \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u0438\u044E ${event2.videoCount || 0} \u0432\u0438\u0434\u0435\u043E`;
+        return event.skippedExisting ? `\u0413\u043E\u0442\u043E\u0432\u043E \u043A \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u0438\u044E ${event.videoCount || 0} \u0432\u0438\u0434\u0435\u043E (\u0443\u0436\u0435 \u0432 \u043E\u0447\u0435\u0440\u0435\u0434\u0438 ${event.skippedExisting})` : `\u0413\u043E\u0442\u043E\u0432\u043E \u043A \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u0438\u044E ${event.videoCount || 0} \u0432\u0438\u0434\u0435\u043E`;
       case "adding":
-        return `\u0414\u043E\u0431\u0430\u0432\u043B\u044F\u044E ${event2.addCount || 0} \u0432\u0438\u0434\u0435\u043E \u0432 \u043E\u0447\u0435\u0440\u0435\u0434\u044C`;
+        return `\u0414\u043E\u0431\u0430\u0432\u043B\u044F\u044E ${event.addCount || 0} \u0432\u0438\u0434\u0435\u043E \u0432 \u043E\u0447\u0435\u0440\u0435\u0434\u044C`;
       default:
         return "";
     }
   }
-  function handleCollectionProgressEvent(event2 = {}) {
-    if (!event2 || event2.origin !== "auto") {
+  function handleCollectionProgressEvent(event = {}) {
+    if (!event || event.origin !== "auto") {
       return;
     }
-    const phase = event2.phase || "";
+    const phase = event.phase || "";
     if (phase === "start") {
       autoCollectDisplay.active = true;
       showPlaybackNotification({
         title: "\u0421\u0431\u043E\u0440 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A",
-        body: formatAutoCollectProgress(event2) || "\u0417\u0430\u043F\u0443\u0441\u043A\u0430\u044E \u0441\u0431\u043E\u0440 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A...",
+        body: formatAutoCollectProgress(event) || "\u0417\u0430\u043F\u0443\u0441\u043A\u0430\u044E \u0441\u0431\u043E\u0440 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A...",
         persist: true
       });
       return;
@@ -7671,9 +7710,9 @@
     }
     if (phase === "complete") {
       autoCollectDisplay.active = false;
-      const added = Number(event2.added) || 0;
-      const fetched = Number(event2.fetched) || added;
-      const queueLength = Number(event2.queueLength) || 0;
+      const added = Number(event.added) || 0;
+      const fetched = Number(event.fetched) || added;
+      const queueLength = Number(event.queueLength) || 0;
       const summary = added ? `\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043E ${added} \u0438\u0437 ${fetched}` : "\u041D\u043E\u0432\u044B\u0445 \u0432\u0438\u0434\u0435\u043E \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E";
       const queueLabel = queueLength ? ` \xB7 \u0412 \u043E\u0447\u0435\u0440\u0435\u0434\u0438 ${queueLength}` : "";
       showPlaybackNotification({
@@ -7685,7 +7724,7 @@
     }
     if (phase === "error") {
       autoCollectDisplay.active = false;
-      const message = event2.message || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0431\u0440\u0430\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438";
+      const message = event.message || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0431\u0440\u0430\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438";
       showPlaybackNotification({
         title: "\u0421\u0431\u043E\u0440 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A",
         body: message,
@@ -7693,7 +7732,7 @@
       });
       return;
     }
-    const progress = formatAutoCollectProgress(event2);
+    const progress = formatAutoCollectProgress(event);
     if (progress) {
       showPlaybackNotification({
         title: "\u0421\u0431\u043E\u0440 \u043F\u043E\u0434\u043F\u0438\u0441\u043E\u043A",

@@ -1,5 +1,6 @@
 // Popup and manager helper tests. Covers status messages, cooldown metadata, playback metadata, watched removal, and detail reload decisions.
 import assert from 'assert';
+import { createAddActionsController } from '../src/popup/modules/shared/addActions.js';
 import {
   formatAddResultMessage,
   normalizeAddResponse,
@@ -40,6 +41,7 @@ import { createRemovalGuard } from '../src/popup/modules/shared/removalGuard.js'
     missing: 1,
     added: 2,
   });
+  assert.throws(() => normalizeAddResponse({ error: 'missing list' }), /missing list/);
   assert.deepStrictEqual(normalizeAddResponse(null), {
     state: null,
     requested: null,
@@ -227,4 +229,26 @@ import { createRemovalGuard } from '../src/popup/modules/shared/removalGuard.js'
   assert.ok(!buildYtdlpCommand(queue, {}).includes('"--download-archive"'));
   assert.strictEqual(buildYtdlpCommand([], { format: 'mp4' }), '');
   console.log('manager yt-dlp command builder prepares copyable PowerShell commands');
+}
+
+{
+  let selected = 'original';
+  let sent;
+  const controller = createAddActionsController({
+    addAllBtn: { classList: { contains: () => false, toggle() {} } },
+    getSelectedListId: () => selected,
+    setLoading() {}, setStatus() {}, renderState() {}, updatePlaybackControls() {},
+    async sendMessage(type, payload) {
+      if (type === 'collector:collect') {
+        selected = 'other';
+        return { videoIds: ['videoTest01'] };
+      }
+      sent = payload;
+      return { state: {}, requested: 1, added: 1 };
+    },
+  });
+  controller.applyControlCapabilities({ canAddAll: true });
+  await controller.addFromScope('page');
+  assert.equal(sent.listId, 'original');
+  console.log('popup keeps the selected list while page collection is running');
 }

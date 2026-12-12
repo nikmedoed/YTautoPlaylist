@@ -78,83 +78,26 @@ async function loadLocalRawState() {
     DELETED_HISTORY_STORAGE_KEY,
   ]);
 
-  if (stored?.[LEGACY_STORAGE_KEY]) {
-    const migrated = sanitizeState(stored[LEGACY_STORAGE_KEY]);
-    const {
-      listContents,
-      meta,
-      runtime,
-      autoCollect,
-      deletedHistory,
-      videoProgress,
-    } = splitStateForStorage(migrated);
-    const payload = {
-      [META_STORAGE_KEY]: meta,
-      [RUNTIME_STORAGE_KEY]: runtime,
-      [AUTO_COLLECT_STORAGE_KEY]: autoCollect,
-      [DELETED_HISTORY_STORAGE_KEY]: deletedHistory,
-      [VIDEO_PROGRESS_STORAGE_KEY]: videoProgress,
-    };
-    Object.entries(listContents).forEach(([id, content]) => {
+  if (stored?.[LEGACY_STORAGE_KEY] || stored?.[LISTS_STORAGE_KEY]) {
+    const migrated = sanitizeState(stored[LEGACY_STORAGE_KEY] || composeRawState(
+      stored[META_STORAGE_KEY],
+      stored[RUNTIME_STORAGE_KEY],
+      stored[LISTS_STORAGE_KEY],
+      stored[AUTO_COLLECT_STORAGE_KEY] || stored[LEGACY_AUTO_COLLECT_STORAGE_KEY],
+      stored[DELETED_HISTORY_STORAGE_KEY],
+      stored[VIDEO_PROGRESS_STORAGE_KEY]
+    ));
+    const { payload, listContents } = prepareStorageWrite(migrated);
+    for (const [id, content] of Object.entries(listContents)) {
       payload[getListStorageKey(id)] = content;
-    });
+    }
     await chrome.storage.local.set(payload);
     await chrome.storage.local.remove([
       LEGACY_STORAGE_KEY,
       LISTS_STORAGE_KEY,
       LEGACY_AUTO_COLLECT_STORAGE_KEY,
     ]);
-    return composeRawState(
-      meta,
-      runtime,
-      listContents,
-      autoCollect,
-      deletedHistory,
-      videoProgress
-    );
-  }
-
-  if (stored?.[LISTS_STORAGE_KEY]) {
-    const migrated = composeRawState(
-      stored?.[META_STORAGE_KEY],
-      stored?.[RUNTIME_STORAGE_KEY],
-      stored?.[LISTS_STORAGE_KEY],
-      stored?.[AUTO_COLLECT_STORAGE_KEY] ||
-        stored?.[LEGACY_AUTO_COLLECT_STORAGE_KEY],
-      stored?.[DELETED_HISTORY_STORAGE_KEY]
-    );
-    const sanitized = sanitizeState(migrated);
-    const {
-      listContents,
-      meta,
-      runtime,
-      autoCollect,
-      deletedHistory,
-      videoProgress,
-    } = splitStateForStorage(sanitized);
-    const payload = {
-      [META_STORAGE_KEY]: meta,
-      [RUNTIME_STORAGE_KEY]: runtime,
-      [AUTO_COLLECT_STORAGE_KEY]: autoCollect,
-      [DELETED_HISTORY_STORAGE_KEY]: deletedHistory,
-      [VIDEO_PROGRESS_STORAGE_KEY]: videoProgress,
-    };
-    Object.entries(listContents).forEach(([id, content]) => {
-      payload[getListStorageKey(id)] = content;
-    });
-    await chrome.storage.local.set(payload);
-    await chrome.storage.local.remove([
-      LISTS_STORAGE_KEY,
-      LEGACY_AUTO_COLLECT_STORAGE_KEY,
-    ]);
-    return composeRawState(
-      meta,
-      runtime,
-      listContents,
-      autoCollect,
-      deletedHistory,
-      videoProgress
-    );
+    return migrated;
   }
 
   const meta =
@@ -231,14 +174,7 @@ async function loadRawState({ checkRemoteSync = true } = {}) {
   return resolved.state;
 }
 
-async function persistState(
-  state,
-  { scheduleSync = true, forceListWrite = false } = {}
-) {
-  if (!hasChromeStorage()) {
-    memoryState = deepClone(state);
-    return state;
-  }
+function prepareStorageWrite(state) {
   const {
     listContents,
     meta,
@@ -254,7 +190,18 @@ async function persistState(
     [DELETED_HISTORY_STORAGE_KEY]: deletedHistory,
     [VIDEO_PROGRESS_STORAGE_KEY]: videoProgress,
   };
+  return { payload, listContents };
+}
 
+async function persistState(
+  state,
+  { scheduleSync = true, forceListWrite = false } = {}
+) {
+  if (!hasChromeStorage()) {
+    memoryState = deepClone(state);
+    return state;
+  }
+  const { payload, listContents } = prepareStorageWrite(state);
   let previousLists = null;
   if (memoryState && memoryStorageArea === chrome.storage.local) {
     previousLists = memoryState.lists;
@@ -283,17 +230,21 @@ async function persistState(
     .filter((id) => !nextListIds.includes(id))
     .map(getListStorageKey);
 
+  // Commit destination queues before discarding the source of a move.
+  await chrome.storage.local.set(payload);
+  memoryState = deepClone(state);
+  memoryStorageArea = chrome.storage.local;
   if (toRemove.length) {
-    await chrome.storage.local.remove(toRemove);
+    // Orphaned keys are ignored by the committed list metadata.
+    await chrome.storage.local.remove(toRemove).catch((err) => {
+      console.warn("Failed to clean up obsolete list storage", err);
+    });
   }
 
-  await chrome.storage.local.set(payload);
   if (scheduleSync) {
     const activity = notePlaylistSyncMutation();
     await schedulePlaylistSync(state, { changedAt: activity.changedAt });
   }
-  memoryState = deepClone(state);
-  memoryStorageArea = chrome.storage.local;
   return state;
 }
 

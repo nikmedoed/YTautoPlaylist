@@ -311,6 +311,13 @@ export function sanitizeState(raw) {
     ),
   };
 
+  if (Array.isArray(raw.pendingNotifications)) {
+    const pending = raw.pendingNotifications.filter(
+      (note) => note?.type === "listEmpty" && typeof note.listId === "string"
+    );
+    if (pending.length) state.pendingNotifications = pending;
+  }
+
   const rawLists =
     raw.lists && typeof raw.lists === "object" ? raw.lists : {};
   const listIds = new Set(state.listOrder);

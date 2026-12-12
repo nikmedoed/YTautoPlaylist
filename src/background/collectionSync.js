@@ -1,7 +1,6 @@
 // Runs subscription auto-collection and default-list refill logic. Contains fetch-window calculation, dedupe state, append flow, and progress dispatch.
 import {
-  addVideos,
-  clearPendingDefaultRefresh,
+  appendVideos,
   consumePendingNotifications,
   DEFAULT_LIST,
   getPresentationState,
@@ -16,7 +15,7 @@ import { sendCollectionProgress, notifyState } from "./channel.js";
 import { collectVideos } from "../playlist.js";
 import { resolveThumbnailUrl } from "../utils.js";
 
-let defaultAutoCollectRunning = false;
+let activeCollection = null;
 let defaultAutoCollectPromise = null;
 
 function addEntryIds(target, entries) {
@@ -46,26 +45,10 @@ export function collectAutoCollectSeenIds(
   // needs a durable per-default-list dedupe memory.
   addEntryIds(seenIds, state?.autoCollect?.seenIds || []);
   addEntryIds(seenIds, state?.lists?.[listId]?.queue || []);
-  const history = Array.isArray(state?.history) ? state.history : [];
-  for (const entry of history) {
-    if (entry?.listId === listId || (!entry?.listId && listId === DEFAULT_LIST)) {
-      addEntryIds(seenIds, [entry]);
-    }
-  }
-  const deletedHistory = Array.isArray(state?.deletedHistory)
-    ? state.deletedHistory
-    : [];
-  for (const entry of deletedHistory) {
-    if (entry?.listId === listId || (!entry?.listId && listId === DEFAULT_LIST)) {
-      addEntryIds(seenIds, [entry]);
-    }
-  }
-  const queueRemovals = Array.isArray(state?.queueRemovals)
-    ? state.queueRemovals
-    : [];
-  for (const entry of queueRemovals) {
-    if (entry?.listId === listId || (!entry?.listId && listId === DEFAULT_LIST)) {
-      addEntryIds(seenIds, [entry]);
+  for (const entries of [state?.history, state?.deletedHistory, state?.queueRemovals]) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if ((entry?.listId || DEFAULT_LIST) === listId) addEntryIds(seenIds, [entry]);
     }
   }
   return seenIds;
@@ -81,7 +64,7 @@ export async function dispatchNotifications() {
       ? `Очередь «${note.name}» пустая`
       : "Дополнительный список пустой";
     try {
-      chrome.notifications.create(
+      await chrome.notifications.create(
         `yta_list_empty_${note.listId || Date.now()}`,
         {
           type: "basic",
@@ -109,10 +92,17 @@ async function resolveCollectionStartDate() {
   return new Date(Date.now() - COLLECTION_WINDOW_MS);
 }
 
-// Runs the full subscription collection transaction. The last-run cursor only
-// advances after fetch, filter, append, notification, and presentation refresh
-// all complete successfully.
-export async function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
+// Manual and automatic requests share one fetch and one cursor update.
+export function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
+  if (!activeCollection) {
+    activeCollection = collectSubscriptions(origin).finally(() => {
+      activeCollection = null;
+    });
+  }
+  return activeCollection;
+}
+
+async function collectSubscriptions(origin) {
   const context = { origin };
   const runStartedAt = Date.now();
   const startDate = await resolveCollectionStartDate();
@@ -155,13 +145,11 @@ export async function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
       addCount: uniqueEntries.length,
       queueBefore,
     });
-    if (uniqueEntries.length) {
-      await addVideos(uniqueEntries, DEFAULT_LIST);
-    }
-
-    const afterAdd = await getState();
-    const newLength = afterAdd.lists?.[DEFAULT_LIST]?.queue?.length || 0;
-    const added = Math.max(0, newLength - queueBefore);
+    const { state: afterAdd, added } = await appendVideos(uniqueEntries, DEFAULT_LIST, {
+      skipSeen: true,
+    });
+    const newLength = afterAdd.lists[DEFAULT_LIST].queue.length;
+    skippedExisting += uniqueEntries.length - added;
     await recordDefaultAutoCollect({
       added,
       fetched: uniqueEntries.length,
@@ -194,68 +182,31 @@ export async function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
   }
 }
 
-async function runDefaultAutoCollect(queueLengthHint = 0) {
-  try {
-    await clearPendingDefaultRefresh();
-    const result = await collectAndAppendSubscriptions({ origin: "auto" });
-    if (!result?.added) {
-      const queueSize = Array.isArray(result?.state?.lists)
-        ? result.state.lists.find((list) => list.id === DEFAULT_LIST)?.length ??
-          queueLengthHint
-        : queueLengthHint;
-      if (!queueSize) {
-        await queueListEmptyNotification(DEFAULT_LIST);
-        await notifyState();
-        await dispatchNotifications();
-      }
-    }
-  } finally {
-    defaultAutoCollectRunning = false;
-    defaultAutoCollectPromise = null;
-  }
-}
-
-export async function ensureDefaultQueueFilled(options = {}) {
-  const awaitCompletion = options?.awaitCompletion === true;
-  if (defaultAutoCollectRunning && defaultAutoCollectPromise) {
-    if (awaitCompletion) {
-      try {
-        await defaultAutoCollectPromise;
-      } catch (err) {
-        console.error("Auto-collection failed", err);
-      }
-    }
-    return;
-  }
-
+async function refillDefaultQueue() {
   const { shouldCollect, onCooldown, queueLength } =
     await shouldAutoRefreshDefault();
 
-  if (!shouldCollect && !onCooldown) {
+  if (!shouldCollect && !onCooldown) return;
+  if (shouldCollect) {
+    const { state } = await collectAndAppendSubscriptions();
+    const length = state.lists.find((list) => list.id === DEFAULT_LIST)?.length;
+    if (length !== 0) return;
+  } else if (queueLength !== 0) {
     return;
   }
+  await queueListEmptyNotification(DEFAULT_LIST);
+  await notifyState();
+  await dispatchNotifications();
+}
 
-  if (onCooldown) {
-    if (queueLength === 0) {
-      await queueListEmptyNotification(DEFAULT_LIST);
-      await notifyState();
-      await dispatchNotifications();
-    }
-    await clearPendingDefaultRefresh();
-    return;
+export async function ensureDefaultQueueFilled(options = {}) {
+  // Take the lock before the asynchronous eligibility check.
+  if (!defaultAutoCollectPromise) {
+    defaultAutoCollectPromise = refillDefaultQueue()
+      .catch((err) => console.error("Auto-collection failed", err))
+      .finally(() => {
+        defaultAutoCollectPromise = null;
+      });
   }
-
-  defaultAutoCollectRunning = true;
-  defaultAutoCollectPromise = runDefaultAutoCollect(queueLength);
-  if (awaitCompletion) {
-    try {
-      await defaultAutoCollectPromise;
-    } catch (err) {
-      console.error("Auto-collection failed", err);
-    }
-  } else {
-    defaultAutoCollectPromise.catch((err) => {
-      console.error("Auto-collection failed", err);
-    });
-  }
+  if (options?.awaitCompletion) await defaultAutoCollectPromise;
 }

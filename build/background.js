@@ -404,7 +404,8 @@ function splitStateForStorage(state) {
     history: state.history,
     queueRemovals: state.queueRemovals,
     deletedLists: state.deletedLists,
-    currentTabId: state.currentTabId
+    currentTabId: state.currentTabId,
+    pendingNotifications: state.pendingNotifications || []
   };
   const autoCollect = state.autoCollect;
   const deletedHistory = Array.isArray(state.deletedHistory) ? state.deletedHistory : [];
@@ -649,6 +650,12 @@ function sanitizeState(raw) {
       raw && typeof raw === "object" && raw.videoProgress || (raw?.runtime && typeof raw.runtime === "object" ? raw.runtime.videoProgress : null)
     )
   };
+  if (Array.isArray(raw.pendingNotifications)) {
+    const pending = raw.pendingNotifications.filter(
+      (note) => note?.type === "listEmpty" && typeof note.listId === "string"
+    );
+    if (pending.length) state.pendingNotifications = pending;
+  }
   const rawLists = raw.lists && typeof raw.lists === "object" ? raw.lists : {};
   const listIds = new Set(state.listOrder);
   Object.keys(rawLists).forEach((id) => {
@@ -1342,81 +1349,26 @@ async function loadLocalRawState() {
     LEGACY_AUTO_COLLECT_STORAGE_KEY,
     DELETED_HISTORY_STORAGE_KEY
   ]);
-  if (stored?.[LEGACY_STORAGE_KEY]) {
-    const migrated = sanitizeState(stored[LEGACY_STORAGE_KEY]);
-    const {
-      listContents,
-      meta: meta2,
-      runtime: runtime2,
-      autoCollect: autoCollect2,
-      deletedHistory,
-      videoProgress
-    } = splitStateForStorage(migrated);
-    const payload = {
-      [META_STORAGE_KEY]: meta2,
-      [RUNTIME_STORAGE_KEY]: runtime2,
-      [AUTO_COLLECT_STORAGE_KEY]: autoCollect2,
-      [DELETED_HISTORY_STORAGE_KEY]: deletedHistory,
-      [VIDEO_PROGRESS_STORAGE_KEY]: videoProgress
-    };
-    Object.entries(listContents).forEach(([id, content]) => {
+  if (stored?.[LEGACY_STORAGE_KEY] || stored?.[LISTS_STORAGE_KEY]) {
+    const migrated = sanitizeState(stored[LEGACY_STORAGE_KEY] || composeRawState(
+      stored[META_STORAGE_KEY],
+      stored[RUNTIME_STORAGE_KEY],
+      stored[LISTS_STORAGE_KEY],
+      stored[AUTO_COLLECT_STORAGE_KEY] || stored[LEGACY_AUTO_COLLECT_STORAGE_KEY],
+      stored[DELETED_HISTORY_STORAGE_KEY],
+      stored[VIDEO_PROGRESS_STORAGE_KEY]
+    ));
+    const { payload, listContents } = prepareStorageWrite(migrated);
+    for (const [id, content] of Object.entries(listContents)) {
       payload[getListStorageKey(id)] = content;
-    });
+    }
     await chrome.storage.local.set(payload);
     await chrome.storage.local.remove([
       LEGACY_STORAGE_KEY,
       LISTS_STORAGE_KEY,
       LEGACY_AUTO_COLLECT_STORAGE_KEY
     ]);
-    return composeRawState(
-      meta2,
-      runtime2,
-      listContents,
-      autoCollect2,
-      deletedHistory,
-      videoProgress
-    );
-  }
-  if (stored?.[LISTS_STORAGE_KEY]) {
-    const migrated = composeRawState(
-      stored?.[META_STORAGE_KEY],
-      stored?.[RUNTIME_STORAGE_KEY],
-      stored?.[LISTS_STORAGE_KEY],
-      stored?.[AUTO_COLLECT_STORAGE_KEY] || stored?.[LEGACY_AUTO_COLLECT_STORAGE_KEY],
-      stored?.[DELETED_HISTORY_STORAGE_KEY]
-    );
-    const sanitized = sanitizeState(migrated);
-    const {
-      listContents,
-      meta: meta2,
-      runtime: runtime2,
-      autoCollect: autoCollect2,
-      deletedHistory,
-      videoProgress
-    } = splitStateForStorage(sanitized);
-    const payload = {
-      [META_STORAGE_KEY]: meta2,
-      [RUNTIME_STORAGE_KEY]: runtime2,
-      [AUTO_COLLECT_STORAGE_KEY]: autoCollect2,
-      [DELETED_HISTORY_STORAGE_KEY]: deletedHistory,
-      [VIDEO_PROGRESS_STORAGE_KEY]: videoProgress
-    };
-    Object.entries(listContents).forEach(([id, content]) => {
-      payload[getListStorageKey(id)] = content;
-    });
-    await chrome.storage.local.set(payload);
-    await chrome.storage.local.remove([
-      LISTS_STORAGE_KEY,
-      LEGACY_AUTO_COLLECT_STORAGE_KEY
-    ]);
-    return composeRawState(
-      meta2,
-      runtime2,
-      listContents,
-      autoCollect2,
-      deletedHistory,
-      videoProgress
-    );
+    return migrated;
   }
   const meta = stored?.[META_STORAGE_KEY] && typeof stored[META_STORAGE_KEY] === "object" ? stored[META_STORAGE_KEY] : {};
   const runtime = stored?.[RUNTIME_STORAGE_KEY] && typeof stored[RUNTIME_STORAGE_KEY] === "object" ? stored[RUNTIME_STORAGE_KEY] : {};
@@ -1462,11 +1414,7 @@ async function loadRawState({ checkRemoteSync = true } = {}) {
   }
   return resolved.state;
 }
-async function persistState(state, { scheduleSync = true, forceListWrite = false } = {}) {
-  if (!hasChromeStorage()) {
-    memoryState = deepClone(state);
-    return state;
-  }
+function prepareStorageWrite(state) {
   const {
     listContents,
     meta,
@@ -1482,6 +1430,14 @@ async function persistState(state, { scheduleSync = true, forceListWrite = false
     [DELETED_HISTORY_STORAGE_KEY]: deletedHistory,
     [VIDEO_PROGRESS_STORAGE_KEY]: videoProgress
   };
+  return { payload, listContents };
+}
+async function persistState(state, { scheduleSync = true, forceListWrite = false } = {}) {
+  if (!hasChromeStorage()) {
+    memoryState = deepClone(state);
+    return state;
+  }
+  const { payload, listContents } = prepareStorageWrite(state);
   let previousLists = null;
   if (memoryState && memoryStorageArea === chrome.storage.local) {
     previousLists = memoryState.lists;
@@ -1499,28 +1455,23 @@ async function persistState(state, { scheduleSync = true, forceListWrite = false
   });
   const nextListIds = Object.keys(listContents);
   const toRemove = Object.keys(previousLists).filter((id) => !nextListIds.includes(id)).map(getListStorageKey);
-  if (toRemove.length) {
-    await chrome.storage.local.remove(toRemove);
-  }
   await chrome.storage.local.set(payload);
+  memoryState = deepClone(state);
+  memoryStorageArea = chrome.storage.local;
+  if (toRemove.length) {
+    await chrome.storage.local.remove(toRemove).catch((err) => {
+      console.warn("Failed to clean up obsolete list storage", err);
+    });
+  }
   if (scheduleSync) {
     const activity = notePlaylistSyncMutation();
     await schedulePlaylistSync(state, { changedAt: activity.changedAt });
   }
-  memoryState = deepClone(state);
-  memoryStorageArea = chrome.storage.local;
   return state;
 }
 async function getState() {
   const raw = await loadRawState();
   return sanitizeState(raw);
-}
-async function replaceState(newState) {
-  return enqueueStateWrite(async () => {
-    const sanitized = sanitizeState(newState);
-    await persistState(sanitized, { forceListWrite: true });
-    return sanitized;
-  });
 }
 async function mutateState(mutator) {
   return enqueueStateWrite(async () => {
@@ -2558,7 +2509,9 @@ function withState(mutator) {
   });
 }
 function resolveList(state, listId, { fallback = true } = {}) {
-  if (listId && state.lists[listId]) {
+  if (listId) {
+    if (!fallback && !state.lists[listId]) return null;
+    ensureListExists(state, listId);
     return state.lists[listId];
   }
   if (!fallback) {
@@ -2643,6 +2596,7 @@ function toTimestamp(value) {
 }
 function markListEmpty(state, list) {
   const notifications = ensureNotificationQueue(state);
+  if (notifications.some((note) => note.listId === list.id)) return;
   notifications.push({
     type: "listEmpty",
     listId: list.id,
@@ -2760,15 +2714,6 @@ function appendDeletedHistory(state, entry, listId, options = {}) {
   } catch {
   }
 }
-function ensureDefaultRefreshFlag(state) {
-  const defaultList = state.lists[DEFAULT_LIST_ID];
-  if (!defaultList) return;
-  if (defaultList.queue.length <= 2) {
-    state.pendingDefaultRefresh = true;
-  } else {
-    state.pendingDefaultRefresh = false;
-  }
-}
 function generateListId() {
   return `list_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -2791,7 +2736,7 @@ async function shouldAutoRefreshDefault() {
   const defaultList = state.lists[DEFAULT_LIST_ID];
   const meta = ensureAutoCollectMeta(state);
   const queueLength = defaultList ? defaultList.queue.length : 0;
-  const needRefresh = Boolean(state.pendingDefaultRefresh) || defaultList && queueLength <= 2;
+  const needRefresh = queueLength <= 2;
   const now = Date.now();
   const onCooldown = meta.nextAutoCollectAt && meta.nextAutoCollectAt > now && needRefresh;
   return {
@@ -2800,19 +2745,14 @@ async function shouldAutoRefreshDefault() {
     queueLength
   };
 }
-async function clearPendingDefaultRefresh() {
-  return withState((state) => {
-    delete state.pendingDefaultRefresh;
+async function consumePendingNotifications() {
+  if (!(await getState()).pendingNotifications?.length) return [];
+  let notifications;
+  await withState((state) => {
+    notifications = state.pendingNotifications || [];
+    delete state.pendingNotifications;
     return state;
   });
-}
-async function consumePendingNotifications() {
-  const state = await getState();
-  const notifications = Array.isArray(state.pendingNotifications) ? state.pendingNotifications.slice() : [];
-  if (notifications.length) {
-    state.pendingNotifications = [];
-    await replaceState(state);
-  }
   return notifications;
 }
 async function getAutoCollectMeta() {
@@ -2841,7 +2781,7 @@ async function queueListEmptyNotification(listId = DEFAULT_LIST_ID) {
   return withState((state) => {
     ensureListExists(state, listId);
     const list = state.lists[listId];
-    markListEmpty(state, list);
+    if (!list.queue.length) markListEmpty(state, list);
     return state;
   });
 }
@@ -2883,9 +2823,6 @@ async function playHistoryEntry(position = 0, options = {}) {
     state.currentListId = list.id;
     state.currentVideoId = revived.id;
     bumpListRevision(list);
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    }
     return state;
   });
 }
@@ -2916,21 +2853,25 @@ async function restoreDeletedEntry(position = 0) {
     if (list.currentIndex === null) {
       list.currentIndex = 0;
     }
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    }
     return state;
   });
 }
 
 // src/store/actions/queue.js
 async function addVideos(entries = [], listId = null) {
+  return (await appendVideos(entries, listId)).state;
+}
+async function appendVideos(entries, listId, { skipSeen = false } = {}) {
   if (!Array.isArray(entries) || !entries.length) {
-    return getState();
+    return { state: await getState(), added: 0 };
   }
-  return withState((state) => {
-    const list = resolveList(state, listId);
+  let added = 0;
+  const state = await withState((state2) => {
+    const list = resolveList(state2, listId);
     const existingIds = new Set(list.queue.map((item) => item.id));
+    if (skipSeen && list.id === DEFAULT_LIST_ID) {
+      for (const id of state2.autoCollect.seenIds) existingIds.add(id);
+    }
     const incoming = [];
     for (const entry of entries) {
       try {
@@ -2943,12 +2884,13 @@ async function addVideos(entries = [], listId = null) {
       }
     }
     if (!incoming.length) {
-      return state;
+      return state2;
     }
+    added = incoming.length;
     list.queue = list.queue.concat(incoming);
     if (list.id === DEFAULT_LIST_ID) {
       rememberAutoCollectSeenIds(
-        state,
+        state2,
         incoming.map((entry) => entry.id)
       );
     }
@@ -2956,11 +2898,9 @@ async function addVideos(entries = [], listId = null) {
     if (list.currentIndex === null && list.queue.length) {
       list.currentIndex = 0;
     }
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    }
-    return state;
+    return state2;
   });
+  return { state, added };
 }
 async function removeVideos(videoIds, { listId = null } = {}) {
   const ids = Array.isArray(videoIds) ? videoIds : [videoIds];
@@ -2979,7 +2919,6 @@ async function removeVideos(videoIds, { listId = null } = {}) {
     }
     const idSet = new Set(uniqueIds);
     let removedAny = false;
-    let touchedDefault = false;
     const emptied = [];
     for (const list of targets) {
       if (!list || !Array.isArray(list.queue) || !list.queue.length) {
@@ -3007,17 +2946,12 @@ async function removeVideos(videoIds, { listId = null } = {}) {
         continue;
       }
       bumpListRevision(list);
-      if (list.id === DEFAULT_LIST_ID) {
-        touchedDefault = true;
-      } else if (!list.queue.length) {
+      if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {
         emptied.push(list);
       }
     }
     if (!removedAny) {
       return state;
-    }
-    if (touchedDefault) {
-      ensureDefaultRefreshFlag(state);
     }
     emptied.forEach((list) => {
       markListEmpty(state, list);
@@ -3033,7 +2967,7 @@ async function recordWatchedVideo(videoId, listId, playbackTabId) {
     const located = findVideo(state2, videoId, {
       preferListId: playbackTabId === void 0 ? listId : state2.currentListId
     });
-    if (!located) {
+    if (!located || listId && located.list.id !== listId) {
       return state2;
     }
     const { list, index } = located;
@@ -3062,9 +2996,7 @@ async function recordWatchedVideo(videoId, listId, playbackTabId) {
       state2.currentVideoId = nextEntry?.id ?? null;
       if (nextEntry) list.currentIndex = shouldRemove ? index : index + 1;
     }
-    if (list.id === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state2);
-    } else if (!list.queue.length) {
+    if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {
       markListEmpty(state2, list);
     }
     if (listChanged) {
@@ -3085,7 +3017,7 @@ async function finishPlaybackVideo(videoId, tabId) {
 }
 function postponeVideoInState(state, videoId, listId = null) {
   const located = findVideo(state, videoId, { preferListId: listId });
-  if (!located) {
+  if (!located || listId && located.list.id !== listId) {
     return state;
   }
   const { list, index } = located;
@@ -3137,7 +3069,7 @@ async function getNextQueueEntry(stateInput = null) {
   return list.queue[nextIndex];
 }
 async function reorderQueue(videoId, targetIndex, listId = null) {
-  if (!videoId || typeof targetIndex !== "number") {
+  if (!videoId || !Number.isInteger(targetIndex)) {
     return getState();
   }
   return withState((state) => {
@@ -3159,9 +3091,10 @@ async function reorderQueue(videoId, targetIndex, listId = null) {
     return state;
   });
 }
-function moveVideoInState(state, videoId, targetListId) {
+function moveVideoInState(state, videoId, targetListId, sourceListId) {
   ensureListExists(state, targetListId);
-  const located = findVideo(state, videoId);
+  const located = findVideo(state, videoId, { preferListId: sourceListId });
+  if (sourceListId && located?.list.id !== sourceListId) return false;
   if (!located) return false;
   const { list, index } = located;
   if (list.id === targetListId) return false;
@@ -3170,9 +3103,7 @@ function moveVideoInState(state, videoId, targetListId) {
   appendQueueRemoval(state, entry, list.id, { removedAt: movedAt });
   adjustIndexAfterRemoval(list, index);
   bumpListRevision(list);
-  if (list.id === DEFAULT_LIST_ID) {
-    ensureDefaultRefreshFlag(state);
-  } else if (!list.queue.length) {
+  if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {
     markListEmpty(state, list);
   }
   const target = state.lists[targetListId];
@@ -3190,28 +3121,18 @@ function moveVideoInState(state, videoId, targetListId) {
   if (target.currentIndex === null) {
     target.currentIndex = 0;
   }
-  if (target.id === DEFAULT_LIST_ID) {
-    ensureDefaultRefreshFlag(state);
-  }
   if (state.currentListId === list.id && state.currentVideoId === videoId) {
     state.currentVideoId = null;
   }
   return true;
 }
-async function moveVideoToList(videoId, targetListId) {
-  if (!videoId || !targetListId) return getState();
-  return withState((state) => {
-    moveVideoInState(state, videoId, targetListId);
-    return state;
-  });
-}
-async function moveVideosToList(videoIds, targetListId) {
+async function moveVideosToList(videoIds, targetListId, sourceListId = null) {
   const ids = Array.isArray(videoIds) ? videoIds : [videoIds];
   if (!ids.length || !targetListId) return getState();
   return withState((state) => {
     for (const videoId of ids) {
       if (typeof videoId === "string" && videoId) {
-        moveVideoInState(state, videoId, targetListId);
+        moveVideoInState(state, videoId, targetListId, sourceListId);
       }
     }
     return state;
@@ -3260,14 +3181,30 @@ async function setListFreeze(listId, freeze) {
     return state;
   });
 }
+function appendMissingVideos(state, source, target) {
+  const existingIds = new Set(target.queue.map((item) => item.id));
+  const appendedIds = [];
+  for (const entry of source.queue) {
+    if (!existingIds.has(entry.id)) {
+      target.queue.push(entry);
+      existingIds.add(entry.id);
+      appendedIds.push(entry.id);
+    }
+  }
+  if (appendedIds.length) bumpListRevision(target);
+  if (target.id === DEFAULT_LIST_ID) {
+    rememberAutoCollectSeenIds(state, appendedIds);
+  }
+  if (target.currentIndex === null && target.queue.length) {
+    target.currentIndex = 0;
+  }
+}
 function detachList(state, listId) {
   const list = state.lists[listId];
   delete state.lists[listId];
   state.listOrder = state.listOrder.filter((id) => id !== listId);
   if (state.currentListId === listId) {
     state.currentListId = DEFAULT_LIST_ID;
-  }
-  if (state.currentListId === DEFAULT_LIST_ID) {
     state.currentVideoId = null;
   }
   return list;
@@ -3278,6 +3215,10 @@ async function removeList(listId, { mode = "move", targetListId = DEFAULT_LIST_I
   }
   return withState((state) => {
     ensureListExists(state, listId);
+    if (mode !== "delete") {
+      ensureListExists(state, targetListId || DEFAULT_LIST_ID);
+      if (targetListId === listId) throw new Error("Cannot move a list into itself");
+    }
     const list = detachList(state, listId);
     state.deletedLists = {
       ...state.deletedLists || {},
@@ -3285,27 +3226,12 @@ async function removeList(listId, { mode = "move", targetListId = DEFAULT_LIST_I
     };
     if (mode === "delete") {
       if (list.queue.length) {
-        ensureNotificationQueue(state);
         markListEmpty(state, list);
       }
       return state;
     }
     const target = resolveList(state, targetListId || DEFAULT_LIST_ID);
-    const existingIds = new Set(target.queue.map((item) => item.id));
-    const appendedIds = [];
-    for (const entry of list.queue) {
-      if (!existingIds.has(entry.id)) {
-        target.queue.push(entry);
-        existingIds.add(entry.id);
-        appendedIds.push(entry.id);
-      }
-    }
-    if (target.id === DEFAULT_LIST_ID) {
-      rememberAutoCollectSeenIds(state, appendedIds);
-    }
-    if (target.currentIndex === null && target.queue.length) {
-      target.currentIndex = 0;
-    }
+    appendMissingVideos(state, list, target);
     return state;
   });
 }
@@ -3402,31 +3328,9 @@ async function moveAllVideos(sourceListId, targetListId) {
     if (!source.queue.length) {
       return state;
     }
-    const existingIds = new Set(target.queue.map((item) => item.id));
-    let appended = false;
-    const appendedIds = [];
-    const sourceIds = [];
-    for (const entry of source.queue) {
-      if (source.id === DEFAULT_LIST_ID && entry?.id) {
-        sourceIds.push(entry.id);
-      }
-      if (!existingIds.has(entry.id)) {
-        target.queue.push(entry);
-        appended = true;
-        appendedIds.push(entry.id);
-      }
-    }
-    if (source.id === DEFAULT_LIST_ID && sourceIds.length) {
-      rememberAutoCollectSeenIds(state, sourceIds);
-    }
-    if (appended) {
-      if (target.id === DEFAULT_LIST_ID) {
-        rememberAutoCollectSeenIds(state, appendedIds);
-      }
-      bumpListRevision(target);
-    }
-    if (target.currentIndex === null && target.queue.length) {
-      target.currentIndex = 0;
+    appendMissingVideos(state, source, target);
+    if (source.id === DEFAULT_LIST_ID) {
+      rememberAutoCollectSeenIds(state, source.queue.map((entry) => entry.id));
     }
     if (state.currentListId === source.id && state.currentVideoId) {
       state.currentVideoId = null;
@@ -3435,12 +3339,6 @@ async function moveAllVideos(sourceListId, targetListId) {
     source.queue = [];
     source.currentIndex = null;
     bumpListRevision(source);
-    if (sourceWasDefault) {
-      state.pendingDefaultRefresh = true;
-    }
-    if (targetListId === DEFAULT_LIST_ID) {
-      ensureDefaultRefreshFlag(state);
-    }
     if (!sourceWasDefault) {
       markListEmpty(state, source);
     }
@@ -4770,7 +4668,7 @@ async function collectVideos(startDate = new Date(Date.now() - 6048e5), progress
 }
 
 // src/background/collectionSync.js
-var defaultAutoCollectRunning = false;
+var activeCollection = null;
 var defaultAutoCollectPromise = null;
 function addEntryIds(target, entries) {
   if (!(target instanceof Set) || !Array.isArray(entries)) {
@@ -4788,22 +4686,10 @@ function collectAutoCollectSeenIds(state, { listId = DEFAULT_LIST_ID } = {}) {
   const seenIds = /* @__PURE__ */ new Set();
   addEntryIds(seenIds, state?.autoCollect?.seenIds || []);
   addEntryIds(seenIds, state?.lists?.[listId]?.queue || []);
-  const history = Array.isArray(state?.history) ? state.history : [];
-  for (const entry of history) {
-    if (entry?.listId === listId || !entry?.listId && listId === DEFAULT_LIST_ID) {
-      addEntryIds(seenIds, [entry]);
-    }
-  }
-  const deletedHistory = Array.isArray(state?.deletedHistory) ? state.deletedHistory : [];
-  for (const entry of deletedHistory) {
-    if (entry?.listId === listId || !entry?.listId && listId === DEFAULT_LIST_ID) {
-      addEntryIds(seenIds, [entry]);
-    }
-  }
-  const queueRemovals = Array.isArray(state?.queueRemovals) ? state.queueRemovals : [];
-  for (const entry of queueRemovals) {
-    if (entry?.listId === listId || !entry?.listId && listId === DEFAULT_LIST_ID) {
-      addEntryIds(seenIds, [entry]);
+  for (const entries of [state?.history, state?.deletedHistory, state?.queueRemovals]) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if ((entry?.listId || DEFAULT_LIST_ID) === listId) addEntryIds(seenIds, [entry]);
     }
   }
   return seenIds;
@@ -4816,7 +4702,7 @@ async function dispatchNotifications() {
     const title = "\u0421\u043F\u0438\u0441\u043E\u043A \u0437\u0430\u043A\u043E\u043D\u0447\u0438\u043B\u0441\u044F";
     const message = note.name ? `\u041E\u0447\u0435\u0440\u0435\u0434\u044C \xAB${note.name}\xBB \u043F\u0443\u0441\u0442\u0430\u044F` : "\u0414\u043E\u043F\u043E\u043B\u043D\u0438\u0442\u0435\u043B\u044C\u043D\u044B\u0439 \u0441\u043F\u0438\u0441\u043E\u043A \u043F\u0443\u0441\u0442\u043E\u0439";
     try {
-      chrome.notifications.create(
+      await chrome.notifications.create(
         `yta_list_empty_${note.listId || Date.now()}`,
         {
           type: "basic",
@@ -4841,7 +4727,15 @@ async function resolveCollectionStartDate() {
   }
   return new Date(Date.now() - COLLECTION_WINDOW_MS);
 }
-async function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
+function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
+  if (!activeCollection) {
+    activeCollection = collectSubscriptions(origin).finally(() => {
+      activeCollection = null;
+    });
+  }
+  return activeCollection;
+}
+async function collectSubscriptions(origin) {
   const context = { origin };
   const runStartedAt = Date.now();
   const startDate = await resolveCollectionStartDate();
@@ -4884,12 +4778,11 @@ async function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
       addCount: uniqueEntries.length,
       queueBefore
     });
-    if (uniqueEntries.length) {
-      await addVideos(uniqueEntries, DEFAULT_LIST_ID);
-    }
-    const afterAdd = await getState();
-    const newLength = afterAdd.lists?.[DEFAULT_LIST_ID]?.queue?.length || 0;
-    const added = Math.max(0, newLength - queueBefore);
+    const { state: afterAdd, added } = await appendVideos(uniqueEntries, DEFAULT_LIST_ID, {
+      skipSeen: true
+    });
+    const newLength = afterAdd.lists[DEFAULT_LIST_ID].queue.length;
+    skippedExisting += uniqueEntries.length - added;
     await recordDefaultAutoCollect({
       added,
       fetched: uniqueEntries.length,
@@ -4921,61 +4814,27 @@ async function collectAndAppendSubscriptions({ origin = "auto" } = {}) {
     throw err;
   }
 }
-async function runDefaultAutoCollect(queueLengthHint = 0) {
-  try {
-    await clearPendingDefaultRefresh();
-    const result = await collectAndAppendSubscriptions({ origin: "auto" });
-    if (!result?.added) {
-      const queueSize = Array.isArray(result?.state?.lists) ? result.state.lists.find((list) => list.id === DEFAULT_LIST_ID)?.length ?? queueLengthHint : queueLengthHint;
-      if (!queueSize) {
-        await queueListEmptyNotification(DEFAULT_LIST_ID);
-        await notifyState();
-        await dispatchNotifications();
-      }
-    }
-  } finally {
-    defaultAutoCollectRunning = false;
-    defaultAutoCollectPromise = null;
+async function refillDefaultQueue() {
+  const { shouldCollect, onCooldown, queueLength } = await shouldAutoRefreshDefault();
+  if (!shouldCollect && !onCooldown) return;
+  if (shouldCollect) {
+    const { state } = await collectAndAppendSubscriptions();
+    const length = state.lists.find((list) => list.id === DEFAULT_LIST_ID)?.length;
+    if (length !== 0) return;
+  } else if (queueLength !== 0) {
+    return;
   }
+  await queueListEmptyNotification(DEFAULT_LIST_ID);
+  await notifyState();
+  await dispatchNotifications();
 }
 async function ensureDefaultQueueFilled(options = {}) {
-  const awaitCompletion = options?.awaitCompletion === true;
-  if (defaultAutoCollectRunning && defaultAutoCollectPromise) {
-    if (awaitCompletion) {
-      try {
-        await defaultAutoCollectPromise;
-      } catch (err) {
-        console.error("Auto-collection failed", err);
-      }
-    }
-    return;
-  }
-  const { shouldCollect, onCooldown, queueLength } = await shouldAutoRefreshDefault();
-  if (!shouldCollect && !onCooldown) {
-    return;
-  }
-  if (onCooldown) {
-    if (queueLength === 0) {
-      await queueListEmptyNotification(DEFAULT_LIST_ID);
-      await notifyState();
-      await dispatchNotifications();
-    }
-    await clearPendingDefaultRefresh();
-    return;
-  }
-  defaultAutoCollectRunning = true;
-  defaultAutoCollectPromise = runDefaultAutoCollect(queueLength);
-  if (awaitCompletion) {
-    try {
-      await defaultAutoCollectPromise;
-    } catch (err) {
-      console.error("Auto-collection failed", err);
-    }
-  } else {
-    defaultAutoCollectPromise.catch((err) => {
-      console.error("Auto-collection failed", err);
+  if (!defaultAutoCollectPromise) {
+    defaultAutoCollectPromise = refillDefaultQueue().catch((err) => console.error("Auto-collection failed", err)).finally(() => {
+      defaultAutoCollectPromise = null;
     });
   }
+  if (options?.awaitCompletion) await defaultAutoCollectPromise;
 }
 
 // src/background/services.js
@@ -4993,27 +4852,6 @@ function normalizeStringIdList(values) {
     )
   );
 }
-function resolveAddTargetListId(state, requestedListId) {
-  const lists = state?.lists || {};
-  if (requestedListId && lists[requestedListId]) {
-    return requestedListId;
-  }
-  if (state?.currentListId && lists[state.currentListId]) {
-    return state.currentListId;
-  }
-  if (lists[DEFAULT_LIST_ID]) {
-    return DEFAULT_LIST_ID;
-  }
-  const ids = Object.keys(lists);
-  return ids.length ? ids[0] : DEFAULT_LIST_ID;
-}
-function countAddedEntriesInQueue(nextState, listId, beforeState) {
-  const previousIds = new Set(
-    (beforeState?.lists?.[listId]?.queue || []).map((entry) => entry.id)
-  );
-  const list = nextState?.lists?.[listId];
-  return (list?.queue || []).filter((entry) => !previousIds.has(entry.id)).length;
-}
 function notifyMutationState(state) {
   notifyState(state).catch((err) => {
     console.error("State notification failed", err);
@@ -5025,12 +4863,14 @@ function dispatchMutationNotifications() {
   });
 }
 async function applyMutation(mutator, options = {}) {
+  return publishMutation(await mutator(), options);
+}
+function publishMutation(result, options) {
   const {
     notify = true,
     dispatch = false,
     ensureDefault = false
   } = options;
-  const result = await mutator();
   if (notify) {
     notifyMutationState(result);
   }
@@ -5071,18 +4911,16 @@ async function handleAddByIds(message) {
       added: 0
     };
   }
-  const beforeState = await getState();
-  const requestedListId = message?.listId || null;
-  const targetListId = resolveAddTargetListId(beforeState, requestedListId);
+  const targetListId = message?.listId || (await getState()).currentListId;
   const entries = await fetchVideoEntries(uniqueIds);
   const fetchedIds = new Set(entries.map((entry) => entry?.id).filter(Boolean));
   const missing = uniqueIds.filter((id) => !fetchedIds.has(id)).length;
-  const afterState = await applyMutation(() => addVideos(entries, targetListId), {
+  const { state: updated, added } = await appendVideos(entries, targetListId);
+  publishMutation(updated, {
     dispatch: true,
     ensureDefault: Boolean(message?.ensureDefault)
   });
   const state = await getPresentationState();
-  const added = countAddedEntriesInQueue(afterState, targetListId, beforeState);
   return {
     state,
     requested: uniqueIds.length,
@@ -5101,7 +4939,7 @@ async function handleRemoveVideos(videoIds, listId = null) {
     { dispatch: true, ensureDefault: true }
   );
 }
-async function handleMoveVideos(videoIds, targetListId) {
+async function handleMoveVideos(videoIds, targetListId, sourceListId) {
   if (!targetListId) {
     return getPresentationState();
   }
@@ -5110,7 +4948,7 @@ async function handleMoveVideos(videoIds, targetListId) {
     return getPresentationState();
   }
   return mutateAndPresent(
-    () => moveVideosToList(ids, targetListId),
+    () => moveVideosToList(ids, targetListId, sourceListId),
     { dispatch: true, ensureDefault: true }
   );
 }
@@ -5538,36 +5376,27 @@ var optionsHandlers = {
 function buildWatchUrl(videoId) {
   return `https://www.youtube.com/watch?v=${videoId}`;
 }
-function extractTabUrl(tab) {
-  if (!tab || typeof tab !== "object") {
-    return null;
-  }
-  if (typeof tab.url === "string" && tab.url) {
-    return tab.url;
-  }
-  if (typeof tab.pendingUrl === "string" && tab.pendingUrl) {
-    return tab.pendingUrl;
+function youtubeTabUrl(tab) {
+  try {
+    const url = new URL(tab?.pendingUrl || tab?.url);
+    const host = url.hostname;
+    if (host === "youtu.be" || host === "www.youtu.be" || host === "youtube.com" || host.endsWith(".youtube.com")) return url.href;
+  } catch {
   }
   return null;
 }
-function isYouTubeUrl(url) {
-  if (typeof url !== "string" || !url) {
-    return false;
-  }
+async function reuseVideoTab(tab, videoId, activate) {
+  const url = youtubeTabUrl(tab);
+  if (!url) return null;
   try {
-    const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
-    if (host === "youtu.be" || host === "www.youtu.be") {
-      return true;
+    if (parseVideoId(url) === videoId) {
+      return activate ? await chrome.tabs.update(tab.id, { active: true }) : tab;
     }
-    return host === "youtube.com" || host.endsWith(".youtube.com");
-  } catch {
-    return false;
+    return await chrome.tabs.update(tab.id, { url: buildWatchUrl(videoId), active: activate });
+  } catch (err) {
+    console.warn("Failed to reuse YouTube tab", err);
+    return null;
   }
-}
-function isSameVideoInTab(tab, videoId) {
-  const currentId = parseVideoId(extractTabUrl(tab));
-  return Boolean(currentId && currentId === videoId);
 }
 async function ensureTab(tabId) {
   if (typeof tabId !== "number" || !Number.isInteger(tabId)) return null;
@@ -5576,13 +5405,6 @@ async function ensureTab(tabId) {
   } catch {
     return null;
   }
-}
-async function resolvePreferredTab(preferredIds = []) {
-  for (const id of preferredIds) {
-    const tab = await ensureTab(id);
-    if (tab) return tab;
-  }
-  return null;
 }
 function findVideoLocation(state, videoId) {
   if (!state || !videoId || !state.lists) {
@@ -5609,21 +5431,9 @@ async function openVideo(videoId, options = {}) {
     if (stateHint && typeof stateHint.currentTabId === "number" && !preferred.includes(stateHint.currentTabId)) {
       preferred.push(stateHint.currentTabId);
     }
-    const resolved = await resolvePreferredTab(preferred);
-    if (resolved) {
-      try {
-        if (isSameVideoInTab(resolved, videoId)) {
-          targetTab = activate ? await chrome.tabs.update(resolved.id, { active: true }) : resolved;
-        } else {
-          targetTab = await chrome.tabs.update(resolved.id, {
-            url,
-            active: activate
-          });
-        }
-      } catch (err) {
-        console.warn("Failed to reuse tab, opening new one", err);
-        targetTab = null;
-      }
+    for (const id of preferred) {
+      targetTab = await reuseVideoTab(await ensureTab(id), videoId, activate);
+      if (targetTab) break;
     }
   }
   if (!targetTab && !forceNewTab) {
@@ -5632,21 +5442,7 @@ async function openVideo(videoId, options = {}) {
         active: true,
         lastFocusedWindow: true
       });
-      if (activeTab && isYouTubeUrl(extractTabUrl(activeTab))) {
-        try {
-          if (isSameVideoInTab(activeTab, videoId)) {
-            targetTab = activate ? await chrome.tabs.update(activeTab.id, { active: true }) : activeTab;
-          } else {
-            targetTab = await chrome.tabs.update(activeTab.id, {
-              url,
-              active: activate
-            });
-          }
-        } catch (err) {
-          console.warn("Failed to reuse active YouTube tab", err);
-          targetTab = null;
-        }
-      }
+      targetTab = await reuseVideoTab(activeTab, videoId, activate);
     } catch (err) {
       console.warn("Failed to query active tab", err);
     }
@@ -5733,7 +5529,7 @@ function advanceToNext(options = {}) {
 }
 async function advanceAfterVideoEnd({ tabId, videoId }) {
   const tab = await ensureTab(tabId);
-  if (!tab || parseVideoId(tab.pendingUrl || tab.url) !== videoId) {
+  if (!tab || parseVideoId(youtubeTabUrl(tab)) !== videoId) {
     return { handled: false, reason: "STALE_VIDEO_END" };
   }
   const { state, finished } = await finishPlaybackVideo(videoId, tabId);
@@ -5746,7 +5542,19 @@ async function advanceAfterVideoEnd({ tabId, videoId }) {
       console.error("Auto collection after advancing failed", err);
     });
   }
-  return { handled: Boolean(nextVideoId), nextVideoId, state: buildPresentationState(state) };
+  const response = { handled: Boolean(nextVideoId), nextVideoId, state: buildPresentationState(state) };
+  if (!nextVideoId) return response;
+  const [latest, source] = await Promise.all([getState(), ensureTab(tabId)]);
+  if (!source || parseVideoId(youtubeTabUrl(source)) !== videoId || latest.currentVideoId !== nextVideoId || latest.currentListId !== state.currentListId || latest.currentTabId !== null && latest.currentTabId !== tabId) {
+    return { handled: false, reason: "STALE_VIDEO_END" };
+  }
+  try {
+    await chrome.tabs.update(tabId, { url: buildWatchUrl(nextVideoId) });
+    response.navigated = true;
+  } catch (error) {
+    console.warn("Failed to advance playback tab", error);
+  }
+  return response;
 }
 async function advanceVideo(options) {
   const before = await getState();
@@ -6255,13 +6063,10 @@ var queueHandlers = {
     if (!message?.videoId || !message?.targetListId) {
       return getPresentationState();
     }
-    return mutateAndPresent(
-      () => moveVideoToList(message.videoId, message.targetListId),
-      { dispatch: true, ensureDefault: true }
-    );
+    return handleMoveVideos([message.videoId], message.targetListId, message.sourceListId);
   },
   async "playlist:moveVideos"(message) {
-    return handleMoveVideos(message?.videoIds, message?.targetListId);
+    return handleMoveVideos(message?.videoIds, message?.targetListId, message?.sourceListId);
   },
   async "playlist:moveAll"(message) {
     if (!message?.sourceListId || !message?.targetListId) {

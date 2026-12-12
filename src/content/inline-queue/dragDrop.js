@@ -1,4 +1,5 @@
 // Inline queue drag-and-drop controller. Contains row dragging, target calculation, and reorder messaging.
+import { computeDropTarget } from "./dropTarget.js";
 import {
   inlinePlaylistState,
   sendMessage,
@@ -174,7 +175,7 @@ function updateInlineQueueDropTarget(eventTarget, pointerY) {
     eventTarget instanceof Element ? eventTarget.closest(".video-item") : null;
   const items = Array.from(list.querySelectorAll(".video-item"));
   if (!targetItem || targetItem === inlineQueueDragState.draggingEl) {
-    const dropTarget = computeInlineQueuePointerDropTarget(pointerY, items);
+    const dropTarget = computeDropTarget(pointerY, items, inlineQueueDragState.draggingEl);
     inlineQueueDragState.dropIndex = dropTarget.index;
     if (dropTarget.element) {
       dropTarget.element.classList.add(
@@ -184,7 +185,7 @@ function updateInlineQueueDropTarget(eventTarget, pointerY) {
     return;
   }
   const rect = targetItem.getBoundingClientRect();
-  const before = event.clientY < rect.top + rect.height / 2;
+  const before = pointerY < rect.top + rect.height / 2;
   targetItem.classList.add(before ? "drop-before" : "drop-after");
   const baseIndex = items.indexOf(targetItem);
   inlineQueueDragState.dropIndex = before ? baseIndex : baseIndex + 1;
@@ -314,31 +315,6 @@ export function resetInlineQueueDragState() {
   inlineQueueDragState.draggingEl = null;
   inlineQueueDragState.pendingVideoId = null;
   inlineQueueDragState.pendingElement = null;
-}
-
-function computeInlineQueuePointerDropTarget(pointerY, items) {
-  if (!Array.isArray(items) || !items.length) {
-    return { index: 0, element: null, before: null };
-  }
-  const pointer = Number(pointerY);
-  const resolvedPointer = Number.isFinite(pointer) ? pointer : 0;
-  let fallback = null;
-  for (let i = 0; i < items.length; i += 1) {
-    const element = items[i];
-    if (element === inlineQueueDragState.draggingEl) {
-      continue;
-    }
-    const rect = element.getBoundingClientRect();
-    const before = resolvedPointer < rect.top + rect.height / 2;
-    if (before) {
-      return { index: i, element, before: true };
-    }
-    fallback = { index: i + 1, element, before: false };
-  }
-  if (fallback) {
-    return fallback;
-  }
-  return { index: 0, element: null, before: null };
 }
 
 function runInlineQueueAutoScroll(timestamp) {

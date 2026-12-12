@@ -1,11 +1,11 @@
 // Content playback controller. Contains injected control wiring, player event tracking, Media Session handlers, and queue-state sync.
 import {
-  canHandlePlaybackActions,
   getCurrentVideoId,
   inlinePlaylistState,
   sendMessage,
   state,
 } from "../core/base.js";
+import { reportVideoEnd } from "./reportVideoEnd.js";
 import { parseVideoId } from "../../utils.js";
 import {
   updateInlinePlaylistState,
@@ -254,7 +254,7 @@ function handleVideoEnded() {
   if (!beginVideoEndHandling(videoId)) {
     return;
   }
-  sendMessage(
+  reportVideoEnd(() => sendMessage(
     "player:videoEnded",
     { videoId },
     {
@@ -265,9 +265,13 @@ function handleVideoEnded() {
         return null;
       },
     }
-  ).then((resp) => {
+  ), isSamePlayback).then((resp) => {
     if (!isSamePlayback()) return;
-    if (resp?.nextVideoId) navigateToVideoId(resp.nextVideoId);
+    if (!resp || resp.error) {
+      resetVideoEndState(videoId);
+      return;
+    }
+    if (resp.nextVideoId && !resp.navigated) navigateToVideoId(resp.nextVideoId);
     const result = handlePlaybackAdvanceResponse(resp, {
       origin: "auto",
       sourceVideoId: videoId,

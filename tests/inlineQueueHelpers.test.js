@@ -9,7 +9,6 @@ import {
   finishInlineQueueRemovals,
   isInlineQueueRenderLocked,
   markInlineQueueRemovalPending,
-  releaseInlineQueueRenderLock,
 } from "../src/content/inline-queue/pendingRemovals.js";
 
 {
@@ -152,10 +151,11 @@ import {
     filterPendingInlineQueueRemovals(entries, "list-b").map((entry) => entry.id),
     ["first", "second", "third"]
   );
+  markInlineQueueRemovalPending("list-a", "third");
   finishInlineQueueRemovals("list-a", ["second"]);
-  assert.strictEqual(filterPendingInlineQueueRemovals(entries, "list-a"), entries);
   assert.strictEqual(isInlineQueueRenderLocked("list-a"), true);
-  releaseInlineQueueRenderLock("list-a");
+  finishInlineQueueRemovals("list-a", ["third"]);
+  assert.strictEqual(filterPendingInlineQueueRemovals(entries, "list-a"), entries);
   assert.strictEqual(isInlineQueueRenderLocked("list-a"), false);
   console.log("inline queue pending removals suppress stale state per list");
 }
