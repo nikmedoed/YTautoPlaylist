@@ -6,10 +6,9 @@ import {
 import {
   buildSyncState,
   getSyncStateFingerprint,
-} from "./sync.js";
-import {
   normalizeSyncTimestamp,
-} from "./syncSnapshot.js";
+  SYNC_FORMAT_VERSION,
+} from "./syncSnapshotCore.js";
 
 export const DRIVE_SYNC_VERSION = 1;
 
@@ -28,12 +27,13 @@ export function encodePlaylistSnapshots(snapshots = []) {
 }
 
 function parseDrivePlaylistSnapshot(raw) {
-  if (!raw || typeof raw !== "object" || !raw.state) return null;
+  if (!raw?.state?.lists?.default || !Array.isArray(raw.state.lists.default.queue) ||
+      raw.manifest?.version !== SYNC_FORMAT_VERSION || !raw.manifest.hash) return null;
   const state = buildSyncState(raw.state);
   const hash = getSyncStateFingerprint(state);
   const manifest =
     raw.manifest && typeof raw.manifest === "object" ? raw.manifest : {};
-  if (typeof manifest.hash === "string" && manifest.hash && manifest.hash !== hash) {
+  if (manifest.hash !== hash) {
     return null;
   }
   return {

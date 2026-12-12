@@ -11,6 +11,8 @@ import { sanitizeState } from "./sanitizers.js";
 import { deepClone } from "../../utils.js";
 import { buildSyncState, normalizeSyncTimestamp } from "./syncSnapshotCore.js";
 
+import { mergeOrderedIds, reconcileMembership } from "./syncBaseline.js";
+
 export {
   buildSyncSnapshot,
   buildSyncState,
@@ -21,10 +23,6 @@ export {
   storageItemBytes,
   SYNC_FORMAT_VERSION,
 } from "./syncSnapshotCore.js";
-
-function normalizeListForSync(list) {
-  return deepClone(list);
-}
 
 function findVideoInLists(lists, videoId, preferredListId) {
   if (!videoId || !lists || typeof lists !== "object") {
@@ -42,54 +40,30 @@ function findVideoInLists(lists, videoId, preferredListId) {
   return null;
 }
 
-function mergeUniqueQueue(primaryQueue = [], secondaryQueue = []) {
-  const indexById = new Map();
-  const merged = [];
-  [...primaryQueue, ...secondaryQueue].forEach((entry) => {
-    const id = typeof entry?.id === "string" ? entry.id : "";
-    if (!id) {
-      return;
-    }
-    const existingIndex = indexById.get(id);
-    if (existingIndex === undefined) {
-      indexById.set(id, merged.length);
-      merged.push(deepClone(entry));
-      return;
-    }
-    const existing = merged[existingIndex];
-    const existingAddedAt = Number(existing?.addedAt) || 0;
-    const nextAddedAt = Number(entry?.addedAt) || 0;
-    if (nextAddedAt > existingAddedAt) {
-      merged[existingIndex] = deepClone(entry);
-    }
-  });
-  return merged;
-}
-
-function mergeList(primaryList, secondaryList, id) {
+function mergeList(primaryList, secondaryList, id, base) {
   const primary = primaryList || {};
   const secondary = secondaryList || {};
-  const queue = mergeUniqueQueue(primary.queue, secondary.queue);
-  return normalizeListForSync({
-    ...secondary,
-    ...primary,
-    id,
-    queue,
-    revision: Math.max(
-      Number.isInteger(primary.revision) ? primary.revision : 0,
-      Number.isInteger(secondary.revision) ? secondary.revision : 0
-    ),
-  });
+  const entries = new Map();
+  for (const entry of [...(primary.queue || []), ...(secondary.queue || [])]) {
+    const previous = entries.get(entry.id);
+    if (!previous || entry.addedAt > previous.addedAt) entries.set(entry.id, entry);
+  }
+  const ids = list => [...new Set((list?.queue || []).map(entry => entry.id))];
+  const queue = mergeOrderedIds(ids(primary), ids(secondary), ids(base)).map(key => entries.get(key));
+  return {
+    ...secondary, ...primary, id, queue,
+    revision: Math.max(primary.revision || 0, secondary.revision || 0),
+  };
 }
 
-function mergeLists(primaryLists, secondaryLists) {
+function mergeLists(primaryLists, secondaryLists, base) {
   const ids = new Set([
     ...Object.keys(primaryLists || {}),
     ...Object.keys(secondaryLists || {}),
   ]);
   const merged = {};
   ids.forEach((id) => {
-    merged[id] = mergeList(primaryLists?.[id], secondaryLists?.[id], id);
+    merged[id] = mergeList(primaryLists?.[id], secondaryLists?.[id], id, base?.lists[id]);
   });
   return merged;
 }
@@ -211,16 +185,6 @@ function applyRemovalMarkersToLists(
   return lists;
 }
 
-function mergeListOrder(primaryOrder = [], secondaryOrder = [], lists = {}) {
-  const result = [];
-  [...primaryOrder, ...secondaryOrder, DEFAULT_LIST_ID].forEach((id) => {
-    if (typeof id === "string" && lists[id] && !result.includes(id)) {
-      result.push(id);
-    }
-  });
-  return result;
-}
-
 function datedEntryIdKey(entry) {
   return typeof entry?.id === "string" ? entry.id : "";
 }
@@ -294,22 +258,22 @@ function mergeVideoProgress(primary = {}, secondary = {}) {
     if (!a && !b) {
       return;
     }
-    merged[id] = {
-      percent: Math.max(Number(a?.percent) || 0, Number(b?.percent) || 0),
-      updatedAt: Math.max(Number(a?.updatedAt) || 0, Number(b?.updatedAt) || 0),
-    };
+    merged[id] = !b || (a && a.updatedAt >= b.updatedAt) ? a : b;
   });
   return merged;
 }
 
-export function mergeSyncStatesConservatively(localInput, remoteInput) {
+export function mergeSyncStatesConservatively(localInput, remoteInput, base = null) {
   const local = sanitizeState(localInput);
   const remote = buildSyncState(remoteInput);
-  const history = mergeDatedEntries(remote.history, local.history, "watchedAt");
+  reconcileMembership(local, remote, base);
+  const history = mergeDatedEntries(remote.history, local.history, "watchedAt", {
+    keyFn: listScopedDatedEntryKey,
+  });
   const deletedHistory = mergeDatedEntries(
     remote.deletedHistory,
     local.deletedHistory,
-    "deletedAt"
+    "deletedAt", { keyFn: listScopedDatedEntryKey }
   );
   const queueRemovals = mergeQueueRemovals(
     remote.queueRemovals,
@@ -320,21 +284,20 @@ export function mergeSyncStatesConservatively(localInput, remoteInput) {
     local.videoProgress
   );
   const deletedLists = mergeDeletedLists(remote.deletedLists, local.deletedLists);
-  const lists = applyRemovalMarkersToLists(applyDeletedLists(
-    mergeLists(remote.lists, local.lists),
+  const lists = applyDeletedLists(
+    mergeLists(remote.lists, local.lists, base),
     deletedLists
-  ), {
-    queueRemovals,
-    deletedHistory,
-    deletedLists,
-    history,
-    videoProgress,
-  });
+  );
+  if (!base) {
+    applyRemovalMarkersToLists(lists, { queueRemovals, deletedHistory, history, videoProgress });
+  }
   const current = findVideoInLists(lists, local.currentVideoId, local.currentListId);
   if (current) lists[current.listId].currentIndex = current.index;
   return sanitizeState({
+    pendingNotifications: local.pendingNotifications,
     lists,
-    listOrder: mergeListOrder(remote.listOrder, local.listOrder, lists),
+    listOrder: mergeOrderedIds(remote.listOrder, local.listOrder, base?.listOrder)
+      .filter(id => lists[id]),
     currentListId: current?.listId ?? local.currentListId,
     currentVideoId: current ? local.currentVideoId : null,
     currentTabId: local.currentTabId,
@@ -353,6 +316,7 @@ export function mergeRemoteSyncState(localInput, remoteInput, { replace = false 
   const deletedLists = mergeDeletedLists(remote.deletedLists, replace ? {} : local.deletedLists);
   const merged = sanitizeState({
     ...remote,
+    pendingNotifications: local.pendingNotifications,
     lists: applyDeletedLists(deepClone(remote.lists), deletedLists),
     listOrder: remote.listOrder.filter((id) => !deletedLists[id]),
     deletedLists,

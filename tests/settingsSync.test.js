@@ -2,6 +2,8 @@
 import assert from 'assert';
 import {
   pushLocalSettingsSyncNow,
+  importRemoteSettingsSync,
+  readLocalSettingsFilters,
   resolveRemoteSettingsSyncFilters,
   SETTINGS_SYNC_LOCAL_META_STORAGE_KEY,
   SETTINGS_SYNC_MANIFEST_STORAGE_KEY,
@@ -73,6 +75,16 @@ function installChromeStorageMock() {
     assert.strictEqual(result.pushed, true);
     assert.ok(chromeMock.stores.sync[SETTINGS_SYNC_MANIFEST_STORAGE_KEY]);
     console.log('settings sync explicit push initializes remote storage');
+    const firstDevice = structuredClone(chromeMock.stores.local);
+    chromeMock.stores.local = { filters: firstDevice.filters };
+    await importRemoteSettingsSync({ force: true });
+    chromeMock.stores.local.filters = JSON.stringify({ global: { noShorts: false }, channels: {} });
+    assert.ok((await pushLocalSettingsSyncNow()).pushed);
+    chromeMock.stores.local = firstDevice;
+    assert.ok((await importRemoteSettingsSync()).imported);
+    assert.deepStrictEqual(await readLocalSettingsFilters(), { global: { noShorts: false }, channels: {} });
+    assert.equal((await pushLocalSettingsSyncNow()).pushed, false);
+    console.log('clean devices accept removed filters and do not overwrite them on playlist push');
   } finally {
     chromeMock.restore();
   }

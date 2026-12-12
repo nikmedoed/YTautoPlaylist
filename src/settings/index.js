@@ -85,16 +85,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       setSyncBusy(true);
       const result = await pullRemoteSync();
-      const changed = result?.playlistImported || result?.settingsImported;
-      await refreshSyncStatus(changed
-        ? "Локальные данные слиты с облачной версией."
-        : "Облачной версии пока нет.");
+      const reason = result?.driveReason;
+      await refreshSyncStatus(result?.playlistImported ? "Списки объединены."
+        : reason === "unchanged" ? "Списки уже актуальны."
+        : reason === "local-pending" ? "Локальные изменения ожидают отправки."
+        : reason === "no-drive-remote" ? "Облачной версии пока нет."
+        : "Не удалось получить облачные списки.");
       if (result?.settingsImported) {
         window.setTimeout(() => window.location.reload(), 700);
       }
     } catch (err) {
       console.error("Failed to pull account sync", err);
-      showToast("Не удалось слиять данные с облаком", true);
+      showToast("Не удалось объединить списки", true);
     } finally {
       setSyncBusy(false);
     }
@@ -108,12 +110,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       setSyncBusy(true);
       const result = await pushLocalSync();
-      const pushed = result?.drivePushed || result?.playlistPushed || result?.settingsPushed;
       const message = result?.drivePushed
-        ? "Данные отправлены в облако."
-        : pushed
-          ? "Данные сохранены только в резервное хранилище Chrome."
-          : "Не удалось отправить данные в облако.";
+        ? "Списки отправлены в облако."
+        : result?.driveReason === "unchanged"
+          ? "Списки уже актуальны."
+          : "Не удалось отправить списки в облако.";
       await refreshSyncStatus(message);
     } catch (err) {
       console.error("Failed to push local account sync", err);

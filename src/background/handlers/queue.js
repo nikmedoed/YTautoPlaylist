@@ -16,7 +16,6 @@ import {
   requestAccountSyncFlush,
   refreshRemoteAccountSync,
 } from "../accountSync.js";
-import { notifyState } from "../channel.js";
 import { fetchPlaylistVideoIds } from "../collector.js";
 import {
   addEntries,
@@ -30,18 +29,8 @@ import {
 // every key is a message type sent by popup or content scripts.
 export const queueHandlers = {
   async "playlist:getState"(message, sender) {
-    if (message?.refreshRemote) {
-      refreshRemoteAccountSync({ force: true })
-        .then((result) => {
-          if (result?.playlistImported) {
-            return notifyState();
-          }
-          return null;
-        })
-        .catch((err) => {
-          console.warn("Background remote refresh failed", err);
-        });
-    }
+    refreshRemoteAccountSync({ force: Boolean(message?.refreshRemote) })
+      .catch(err => console.warn("Background remote refresh failed", err));
     requestAccountSyncFlush();
     return getPresentationState();
   },

@@ -207,13 +207,13 @@ function installChromeStorageMock() {
       updatedAt: remoteSnapshot.manifest.updatedAt,
     });
     const state = await getState();
-    assert.strictEqual(imported.imported, false);
-    assert.strictEqual(imported.reason, 'local-pending');
+    assert.strictEqual(imported.imported, true);
+    assert.strictEqual(chromeMock.stores.local[SYNC_LOCAL_META_STORAGE_KEY].pending, false);
     assert.deepStrictEqual(
       state.lists.default.queue.map((entry) => entry.id),
-      ['raceLocal1']
+      ['raceRemote']
     );
-    console.log('startup pending changes are preserved until explicit conflict resolution');
+    console.log('playback selection alone cannot block a remote deletion');
   } finally {
     chromeMock.restore();
   }

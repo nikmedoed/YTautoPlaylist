@@ -201,10 +201,10 @@ var COLLECTION_FETCH_OVERLAP_MS = 48 * 60 * 60 * 1e3;
 // src/store/state/constants.js
 var AUTO_COLLECT_STORAGE_KEY = "subscriptionsCollect";
 var FILTERS_STORAGE_KEY = "filters";
+var SETTINGS_SYNC_ALARM_NAME = "runtimeSettingsSyncFlush";
 var SETTINGS_SYNC_LOCAL_META_STORAGE_KEY = "runtimeSettingsSyncLocal";
 var SETTINGS_SYNC_MANIFEST_STORAGE_KEY = "runtimeSettingsSyncManifest";
 var SETTINGS_SYNC_CHUNK_STORAGE_PREFIX = "runtimeSettingsSyncChunk:";
-var SYNC_ALARM_NAME = "runtimePlaylistSyncFlush";
 var DEFAULT_LIST_ID = "default";
 var DEFAULT_LIST_NAME = "\u041E\u0441\u043D\u043E\u0432\u043D\u043E\u0439";
 var SYNC_DEBOUNCE_MS = 15 * 1e3;
@@ -370,7 +370,7 @@ async function ensureDeviceId(meta = null) {
 }
 async function scheduleAlarm(dueAt) {
   if (typeof chrome !== "undefined" && chrome?.alarms?.create) {
-    chrome.alarms.create(SYNC_ALARM_NAME, { when: dueAt });
+    chrome.alarms.create(SETTINGS_SYNC_ALARM_NAME, { when: dueAt });
   }
 }
 async function readRemoteSettingsSyncSnapshot() {
@@ -422,8 +422,7 @@ async function resolveRemoteSettingsSyncFilters(localFiltersInput) {
   if (!remote) {
     return { filters: localFilters, imported: false };
   }
-  const localUpdatedAt = normalizeSyncTimestamp(meta.localUpdatedAt);
-  const shouldImport = !meta.pending && (localUpdatedAt <= 0 || remote.updatedAt > localUpdatedAt);
+  const shouldImport = !meta.pending && remote.hash !== meta.syncedHash;
   if (!shouldImport) {
     await writeLocalMeta({ ...meta, remoteHash: remote.hash, remoteUpdatedAt: remote.updatedAt });
     return { filters: localFilters, imported: false };
@@ -702,12 +701,12 @@ function formatOffset(value, baseValue) {
 function maxTimestamp(...values) {
   return Math.max(...values.map((value) => Number(value) || 0), 0);
 }
-function describeSyncState(localUpdatedAt, remoteUpdatedAt, pending) {
+function describeSyncState(remoteUpdatedAt, pending, changed) {
   if (!remoteUpdatedAt) return "\u041E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442.";
-  if (pending || localUpdatedAt > remoteUpdatedAt + 1e3) {
-    return "\u0415\u0441\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F, \u0441\u0442\u043E\u0438\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u0438\u0445 \u0432 \u043E\u0431\u043B\u0430\u043A\u043E.";
+  if (pending) {
+    return "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043E\u0436\u0438\u0434\u0430\u044E\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438.";
   }
-  if (remoteUpdatedAt > localUpdatedAt + 1e3) {
+  if (changed) {
     return "\u041E\u0431\u043B\u0430\u0447\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u0441\u0432\u0435\u0436\u0435\u0435 \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0445 \u0434\u0430\u043D\u043D\u044B\u0445.";
   }
   return "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u043E\u0435 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0435 \u0441\u043E\u0432\u043F\u0430\u0434\u0430\u0435\u0442 \u0441 \u043E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439.";
@@ -791,7 +790,7 @@ function renderSyncStatus(target, status, message = "") {
   const summary = doc.createElement("div");
   summary.className = "sync-status__summary";
   const summaryText = doc.createElement("span");
-  summaryText.textContent = describeSyncState(localUpdatedAt, remoteUpdatedAt, pending);
+  summaryText.textContent = errors.length ? "\u0421\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u044F \u043D\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0430." : describeSyncState(remoteUpdatedAt, pending, drive.remoteHash && drive.remoteHash !== playlist.remoteHash);
   const refresh = doc.createElement("button");
   refresh.id = "refreshSyncStatus";
   refresh.type = "button";
@@ -2395,14 +2394,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       setSyncBusy(true);
       const result = await pullRemoteSync();
-      const changed = result?.playlistImported || result?.settingsImported;
-      await refreshSyncStatus(changed ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u0441\u043B\u0438\u0442\u044B \u0441 \u043E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439." : "\u041E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442.");
+      const reason = result?.driveReason;
+      await refreshSyncStatus(result?.playlistImported ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u043E\u0431\u044A\u0435\u0434\u0438\u043D\u0435\u043D\u044B." : reason === "unchanged" ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B." : reason === "local-pending" ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043E\u0436\u0438\u0434\u0430\u044E\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438." : reason === "no-drive-remote" ? "\u041E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442." : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043E\u0431\u043B\u0430\u0447\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438.");
       if (result?.settingsImported) {
         window.setTimeout(() => window.location.reload(), 700);
       }
     } catch (err) {
       console.error("Failed to pull account sync", err);
-      showToast("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043B\u0438\u044F\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435 \u0441 \u043E\u0431\u043B\u0430\u043A\u043E\u043C", true);
+      showToast("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0431\u044A\u0435\u0434\u0438\u043D\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043A\u0438", true);
     } finally {
       setSyncBusy(false);
     }
@@ -2415,8 +2414,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       setSyncBusy(true);
       const result = await pushLocalSync();
-      const pushed = result?.drivePushed || result?.playlistPushed || result?.settingsPushed;
-      const message = result?.drivePushed ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E." : pushed ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B \u0442\u043E\u043B\u044C\u043A\u043E \u0432 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u043E\u0435 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435 Chrome." : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0435 \u0432 \u043E\u0431\u043B\u0430\u043A\u043E.";
+      const message = result?.drivePushed ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E." : result?.driveReason === "unchanged" ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B." : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043A\u0438 \u0432 \u043E\u0431\u043B\u0430\u043A\u043E.";
       await refreshSyncStatus(message);
     } catch (err) {
       console.error("Failed to push local account sync", err);

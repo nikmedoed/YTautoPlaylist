@@ -2,6 +2,7 @@
 // Google Drive appData; chrome.storage.sync is intentionally not used here.
 import {
   SYNC_ALARM_NAME,
+  SYNC_BASELINE_STORAGE_KEY,
   SYNC_DEBOUNCE_MS,
   SYNC_LOCAL_META_STORAGE_KEY,
   SYNC_RETRY_MS,
@@ -9,14 +10,18 @@ import {
 import { sanitizeState } from "./sanitizers.js";
 import { getSyncStateFingerprint, normalizeSyncTimestamp } from "./syncSnapshot.js";
 
+import { makePlaylistBaseline } from "./syncBaseline.js";
+
 let playlistMutationVersion = 0;
-let latestPlaylistMutationAt = 0;
 
 export function notePlaylistSyncMutation(changedAt = Date.now()) {
   const normalizedAt = normalizeSyncTimestamp(changedAt) || Date.now();
   playlistMutationVersion += 1;
-  latestPlaylistMutationAt = Math.max(latestPlaylistMutationAt, normalizedAt);
   return { changedAt: normalizedAt, mutationVersion: playlistMutationVersion };
+}
+
+export function getPlaylistMutationVersion() {
+  return playlistMutationVersion;
 }
 
 export function isPlaylistSyncMutationCurrent(mutationVersion) {
@@ -62,8 +67,9 @@ async function readLocalSyncMeta() {
   return meta && typeof meta === "object" ? meta : {};
 }
 
-async function writeLocalSyncMeta(meta) {
+async function writeLocalSyncMeta(meta, payload = {}) {
   await storageSet("local", {
+    ...payload,
     [SYNC_LOCAL_META_STORAGE_KEY]: {
       ...meta,
       deviceId:
@@ -77,7 +83,13 @@ async function writeLocalSyncMeta(meta) {
 async function scheduleSyncAlarm(dueAt) {
   if (typeof chrome === "undefined") return;
   if (chrome?.alarms?.create) {
-    chrome.alarms.create(SYNC_ALARM_NAME, { when: dueAt });
+    try {
+      await chrome.alarms.create(SYNC_ALARM_NAME, { when: dueAt });
+    } catch (error) {
+      // The pending marker has already been committed. The periodic check
+      // and startup flush can still retry if Chrome rejects this alarm.
+      console.warn("Playlist sync alarm unavailable", error);
+    }
   }
 }
 
@@ -101,10 +113,23 @@ export async function forceRemotePlaylistSyncState(localStateInput) {
   };
 }
 
+export async function readPlaylistBaseline() {
+  const stored = await storageGet("local", SYNC_BASELINE_STORAGE_KEY);
+  return stored[SYNC_BASELINE_STORAGE_KEY] || null;
+}
+
+function baselinePayload(snapshot) {
+  return { [SYNC_BASELINE_STORAGE_KEY]: {
+    ...makePlaylistBaseline(snapshot.state),
+    hash: snapshot.hash,
+    clock: snapshot.clock || {},
+  } };
+}
+
 export async function recordImportedPlaylistSyncSnapshot(
   snapshot,
   stateInput,
-  { force = false, pending = null } = {}
+  { force = false, pending = null, payload = {} } = {}
 ) {
   if (!snapshot?.state) return;
   const now = Date.now();
@@ -112,11 +137,12 @@ export async function recordImportedPlaylistSyncSnapshot(
   const localHash = getSyncStateFingerprint(state);
   const remoteHash = typeof snapshot.hash === "string" ? snapshot.hash : "";
   const localMeta = await readLocalSyncMeta();
-  const remoteUpdatedAt = normalizeSyncTimestamp(snapshot.updatedAt);
+  const remoteUpdatedAt = normalizeSyncTimestamp(snapshot.updatedAt || snapshot.manifest?.updatedAt);
   const mergedNeedsPush =
     !force &&
     (typeof pending === "boolean" ? pending : localHash !== remoteHash);
-  const flushAfter = mergedNeedsPush ? now + SYNC_DEBOUNCE_MS : null;
+  const flushAfter = mergedNeedsPush
+    ? Math.min(localMeta.flushAfter || Infinity, now + SYNC_DEBOUNCE_MS) : null;
   const baselineUpdatedAt =
     force || !mergedNeedsPush
       ? remoteUpdatedAt || now
@@ -130,19 +156,19 @@ export async function recordImportedPlaylistSyncSnapshot(
     localUpdatedAt: baselineUpdatedAt,
     localHash,
     syncedUpdatedAt: baselineUpdatedAt,
-    syncedHash: localHash,
+    syncedHash: mergedNeedsPush ? remoteHash : localHash,
     remoteUpdatedAt,
     remoteHash,
     remoteDeviceId: snapshot.manifest?.deviceId || localMeta.remoteDeviceId || null,
     pending: mergedNeedsPush,
-    pendingSince: null,
+    pendingSince: mergedNeedsPush ? localMeta.pendingSince || now : null,
     flushAfter,
     lastError: null,
-  });
+  }, { ...payload, ...baselinePayload(snapshot) });
   if (flushAfter) await scheduleSyncAlarm(flushAfter);
 }
 
-export async function recordPushedPlaylistSyncSnapshot(snapshot) {
+export async function recordPushedPlaylistSyncSnapshot(snapshot, superseded = false) {
   if (!snapshot?.state) return;
   const now = Date.now();
   const localHash = getSyncStateFingerprint(snapshot.state);
@@ -150,19 +176,20 @@ export async function recordPushedPlaylistSyncSnapshot(snapshot) {
   const localMeta = await readLocalSyncMeta();
   await writeLocalSyncMeta({
     ...localMeta,
-    localUpdatedAt: normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
-    localHash,
+    localUpdatedAt: superseded ? localMeta.localUpdatedAt : normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
+    localHash: superseded ? localMeta.localHash || null : localHash,
     syncedUpdatedAt: normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
     syncedHash: remoteHash,
     remoteUpdatedAt: normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
     remoteHash,
     remoteDeviceId: snapshot.manifest?.deviceId || localMeta.remoteDeviceId || null,
-    pending: false,
-    pendingSince: null,
-    flushAfter: null,
-    lastWriteAt: now,
+    pending: superseded,
+    pendingSince: superseded ? localMeta.pendingSince || now : null,
+    flushAfter: superseded ? localMeta.flushAfter || now + SYNC_DEBOUNCE_MS : null,
+    lastWriteAt: snapshot.unchanged ? localMeta.lastWriteAt || null : now,
     lastError: null,
-  });
+  }, baselinePayload(snapshot));
+  if (superseded) await scheduleSyncAlarm(localMeta.flushAfter || now + SYNC_DEBOUNCE_MS);
 }
 
 export async function recordPlaylistSyncError(error) {
@@ -204,20 +231,21 @@ export async function getPlaylistSyncStatus() {
 
 export async function schedulePlaylistSync(
   stateInput,
-  { immediate = false, changedAt = Date.now() } = {}
+  { immediate = false, changedAt = Date.now(), payload = {} } = {}
 ) {
   if (!hasChromeLocalStorage()) return;
   const localMeta = await readLocalSyncMeta();
   const now = normalizeSyncTimestamp(changedAt) || Date.now();
-  const dueAt = immediate ? now : now + SYNC_DEBOUNCE_MS;
+  const pendingSince = Math.min(localMeta.pendingSince || now, now);
+  const dueAt = immediate ? now : Math.min(now + SYNC_DEBOUNCE_MS, pendingSince + SYNC_RETRY_MS);
   await writeLocalSyncMeta({
     ...localMeta,
     localUpdatedAt: now,
     pending: true,
-    pendingSince: localMeta.pendingSince || now,
+    pendingSince,
     flushAfter: dueAt,
     lastError: null,
-  });
+  }, payload);
   await scheduleSyncAlarm(dueAt);
 }
 
@@ -232,25 +260,7 @@ export async function writePendingPlaylistSync(stateInput = null, options = {}) 
   }
   const now = Date.now();
   const flushAfter = normalizeSyncTimestamp(localMeta.flushAfter);
-  const activeMutationDueAt = latestPlaylistMutationAt
-    ? latestPlaylistMutationAt + SYNC_DEBOUNCE_MS
-    : 0;
-  if (!force && activeMutationDueAt > now) {
-    await writeLocalSyncMeta({
-      ...localMeta,
-      localUpdatedAt: Math.max(
-        normalizeSyncTimestamp(localMeta.localUpdatedAt),
-        latestPlaylistMutationAt
-      ),
-      pending: true,
-      pendingSince: localMeta.pendingSince || latestPlaylistMutationAt,
-      flushAfter: activeMutationDueAt,
-      lastError: null,
-    });
-    await scheduleSyncAlarm(activeMutationDueAt);
-    return { wrote: false, reason: "debounced" };
-  }
-  if (!force && flushAfter && flushAfter > now) {
+  if (!force && flushAfter > now && flushAfter <= now + SYNC_RETRY_MS) {
     await scheduleSyncAlarm(flushAfter);
     return { wrote: false, reason: "debounced" };
   }

@@ -14,6 +14,9 @@ var DELETED_HISTORY_STORAGE_KEY = "runtimePlaylistDeletedHistory";
 var AUTO_COLLECT_STORAGE_KEY = "subscriptionsCollect";
 var LEGACY_AUTO_COLLECT_STORAGE_KEY = "runtimePlaylistAutoCollect";
 var FILTERS_STORAGE_KEY = "filters";
+var SYNC_BASELINE_STORAGE_KEY = "runtimePlaylistSyncBase";
+var SYNC_REFRESH_ALARM_NAME = "runtimePlaylistSyncRefresh";
+var SETTINGS_SYNC_ALARM_NAME = "runtimeSettingsSyncFlush";
 var SYNC_LOCAL_META_STORAGE_KEY = "runtimePlaylistSyncLocal";
 var SETTINGS_SYNC_LOCAL_META_STORAGE_KEY = "runtimeSettingsSyncLocal";
 var SETTINGS_SYNC_MANIFEST_STORAGE_KEY = "runtimeSettingsSyncManifest";
@@ -728,7 +731,7 @@ function hasSyncableUserData(stateInput) {
   const hasCustomList = listIds.some((id) => id !== DEFAULT_LIST_ID);
   const hasQueuedVideos = listIds.some((id) => state.lists[id]?.queue?.length);
   return Boolean(
-    hasCustomList || hasQueuedVideos || state.history?.length || state.deletedHistory?.length || state.queueRemovals?.length || Object.keys(state.videoProgress || {}).length || state.autoCollect?.lastRunAt || state.autoCollect?.seenIds?.length
+    hasCustomList || hasQueuedVideos || state.history?.length || state.deletedHistory?.length || state.queueRemovals?.length || Object.keys(state.deletedLists || {}).length || Object.keys(state.videoProgress || {}).length || state.autoCollect?.lastRunAt || state.autoCollect?.seenIds?.length
   );
 }
 function buildSyncSnapshot(stateInput, { updatedAt, deviceId, maxTotalBytes = Number.POSITIVE_INFINITY } = {}) {
@@ -747,10 +750,113 @@ function buildSyncSnapshot(stateInput, { updatedAt, deviceId, maxTotalBytes = Nu
   return { manifest, state, hash, totalBytes };
 }
 
-// src/store/state/syncSnapshot.js
-function normalizeListForSync(list) {
-  return deepClone(list);
+// src/store/state/syncBaseline.js
+function playlistContentHash(input) {
+  const state = buildSyncState(input);
+  delete state.currentListId;
+  delete state.currentVideoId;
+  for (const list of Object.values(state.lists)) {
+    delete list.currentIndex;
+    delete list.revision;
+  }
+  return hashString(JSON.stringify(state));
 }
+function makePlaylistBaseline(state) {
+  return {
+    contentHash: playlistContentHash(state),
+    lists: Object.fromEntries(Object.entries(state.lists).map(([id, list]) => [
+      id,
+      {
+        name: list.name,
+        freeze: list.freeze,
+        queue: list.queue.map(({ id: id2, addedAt }) => ({ id: id2, addedAt }))
+      }
+    ])),
+    listOrder: state.listOrder,
+    queueRemovals: state.queueRemovals,
+    history: state.history.map(({ id, listId, watchedAt }) => ({ id, listId, watchedAt })),
+    deletedHistory: state.deletedHistory.map(({ id, listId, deletedAt }) => ({ id, listId, deletedAt })),
+    videoProgress: state.videoProgress
+  };
+}
+function removalEvents(state, known = null) {
+  const keys = /* @__PURE__ */ new Set();
+  const add = (id, listId, timestamp) => {
+    const key = `${listId || ""}\0${id}`;
+    const event = `${key}\0${timestamp}`;
+    if (!known) keys.add(event);
+    else if (!known.has(event)) keys.add(key);
+  };
+  for (const item of state.queueRemovals) add(item.id, item.listId, item.removedAt);
+  for (const item of state.deletedHistory) add(item.id, item.listId, item.deletedAt);
+  return keys;
+}
+function reconcileMembership(local, remote, base) {
+  if (!base) return;
+  const known = removalEvents(base);
+  const removedHere = removalEvents(local, known);
+  const removedThere = removalEvents(remote, known);
+  for (const [id, list] of Object.entries(base.lists)) {
+    const a = local.lists[id];
+    const b = remote.lists[id];
+    if (!a || !b) {
+      delete local.lists[id];
+      delete remote.lists[id];
+      continue;
+    }
+    for (const field of ["name", "freeze"]) {
+      if (b[field] === list[field]) b[field] = a[field];
+    }
+    const before = new Map(list.queue.map((entry) => [entry.id, entry.addedAt]));
+    const localIds = new Set(a.queue.map((entry) => entry.id));
+    const remoteIds = new Set(b.queue.map((entry) => entry.id));
+    const keep = (other, removed, entry) => other.has(entry.id) || !removed.has(`${id}\0${entry.id}`) && !removed.has(`\0${entry.id}`) && (!before.has(entry.id) || before.get(entry.id) !== entry.addedAt);
+    a.queue = a.queue.filter((entry) => keep(remoteIds, removedThere, entry));
+    b.queue = b.queue.filter((entry) => keep(localIds, removedHere, entry));
+  }
+  for (const field of ["history", "deletedHistory"]) {
+    const key = (item) => JSON.stringify([
+      item.listId,
+      item.id,
+      field === "history" ? item.watchedAt : item.deletedAt
+    ]);
+    const old = new Set(base[field].map(key));
+    const a = new Set(local[field].map(key));
+    const b = new Set(remote[field].map(key));
+    local[field] = local[field].filter((item) => !old.has(key(item)) || b.has(key(item)));
+    remote[field] = remote[field].filter((item) => !old.has(key(item)) || a.has(key(item)));
+  }
+  for (const [id, previous] of Object.entries(base.videoProgress)) {
+    const a = local.videoProgress[id];
+    const b = remote.videoProgress[id];
+    if (!a && b?.updatedAt === previous.updatedAt) delete remote.videoProgress[id];
+    if (!b && a?.updatedAt === previous.updatedAt) delete local.videoProgress[id];
+  }
+}
+function mergeOrderedIds(remote, local, base = []) {
+  const a = new Set(local);
+  const b = new Set(remote);
+  const common = base.filter((id) => a.has(id) && b.has(id));
+  const shared = new Set(common);
+  const reordered = (ids) => ids.filter((id) => shared.has(id)).some((id, i) => id !== common[i]);
+  const preferLocal = reordered(local) && !reordered(remote);
+  const primary = preferLocal ? local : remote;
+  const secondary = preferLocal ? remote : local;
+  const present = new Set(primary);
+  const before = /* @__PURE__ */ new Map();
+  let run = [];
+  for (const id of secondary) {
+    if (present.has(id)) {
+      if (run.length) before.set(id, run);
+      run = [];
+    } else {
+      run.push(id);
+    }
+  }
+  return primary.flatMap((id) => [...before.get(id) || [], id]).concat(run);
+}
+
+// src/store/state/syncSnapshot.js
 function findVideoInLists(lists, videoId, preferredListId) {
   if (!videoId || !lists || typeof lists !== "object") {
     return null;
@@ -766,52 +872,32 @@ function findVideoInLists(lists, videoId, preferredListId) {
   }
   return null;
 }
-function mergeUniqueQueue(primaryQueue = [], secondaryQueue = []) {
-  const indexById = /* @__PURE__ */ new Map();
-  const merged = [];
-  [...primaryQueue, ...secondaryQueue].forEach((entry) => {
-    const id = typeof entry?.id === "string" ? entry.id : "";
-    if (!id) {
-      return;
-    }
-    const existingIndex = indexById.get(id);
-    if (existingIndex === void 0) {
-      indexById.set(id, merged.length);
-      merged.push(deepClone(entry));
-      return;
-    }
-    const existing = merged[existingIndex];
-    const existingAddedAt = Number(existing?.addedAt) || 0;
-    const nextAddedAt = Number(entry?.addedAt) || 0;
-    if (nextAddedAt > existingAddedAt) {
-      merged[existingIndex] = deepClone(entry);
-    }
-  });
-  return merged;
-}
-function mergeList(primaryList, secondaryList, id) {
+function mergeList(primaryList, secondaryList, id, base) {
   const primary = primaryList || {};
   const secondary = secondaryList || {};
-  const queue = mergeUniqueQueue(primary.queue, secondary.queue);
-  return normalizeListForSync({
+  const entries = /* @__PURE__ */ new Map();
+  for (const entry of [...primary.queue || [], ...secondary.queue || []]) {
+    const previous = entries.get(entry.id);
+    if (!previous || entry.addedAt > previous.addedAt) entries.set(entry.id, entry);
+  }
+  const ids = (list) => [...new Set((list?.queue || []).map((entry) => entry.id))];
+  const queue = mergeOrderedIds(ids(primary), ids(secondary), ids(base)).map((key) => entries.get(key));
+  return {
     ...secondary,
     ...primary,
     id,
     queue,
-    revision: Math.max(
-      Number.isInteger(primary.revision) ? primary.revision : 0,
-      Number.isInteger(secondary.revision) ? secondary.revision : 0
-    )
-  });
+    revision: Math.max(primary.revision || 0, secondary.revision || 0)
+  };
 }
-function mergeLists(primaryLists, secondaryLists) {
+function mergeLists(primaryLists, secondaryLists, base) {
   const ids = /* @__PURE__ */ new Set([
     ...Object.keys(primaryLists || {}),
     ...Object.keys(secondaryLists || {})
   ]);
   const merged = {};
   ids.forEach((id) => {
-    merged[id] = mergeList(primaryLists?.[id], secondaryLists?.[id], id);
+    merged[id] = mergeList(primaryLists?.[id], secondaryLists?.[id], id, base?.lists[id]);
   });
   return merged;
 }
@@ -913,15 +999,6 @@ function applyRemovalMarkersToLists(lists, { queueRemovals = [], deletedHistory 
   });
   return lists;
 }
-function mergeListOrder(primaryOrder = [], secondaryOrder = [], lists = {}) {
-  const result = [];
-  [...primaryOrder, ...secondaryOrder, DEFAULT_LIST_ID].forEach((id) => {
-    if (typeof id === "string" && lists[id] && !result.includes(id)) {
-      result.push(id);
-    }
-  });
-  return result;
-}
 function datedEntryIdKey(entry) {
   return typeof entry?.id === "string" ? entry.id : "";
 }
@@ -983,21 +1060,22 @@ function mergeVideoProgress(primary = {}, secondary = {}) {
     if (!a && !b) {
       return;
     }
-    merged[id] = {
-      percent: Math.max(Number(a?.percent) || 0, Number(b?.percent) || 0),
-      updatedAt: Math.max(Number(a?.updatedAt) || 0, Number(b?.updatedAt) || 0)
-    };
+    merged[id] = !b || a && a.updatedAt >= b.updatedAt ? a : b;
   });
   return merged;
 }
-function mergeSyncStatesConservatively(localInput, remoteInput) {
+function mergeSyncStatesConservatively(localInput, remoteInput, base = null) {
   const local = sanitizeState(localInput);
   const remote = buildSyncState(remoteInput);
-  const history = mergeDatedEntries(remote.history, local.history, "watchedAt");
+  reconcileMembership(local, remote, base);
+  const history = mergeDatedEntries(remote.history, local.history, "watchedAt", {
+    keyFn: listScopedDatedEntryKey
+  });
   const deletedHistory = mergeDatedEntries(
     remote.deletedHistory,
     local.deletedHistory,
-    "deletedAt"
+    "deletedAt",
+    { keyFn: listScopedDatedEntryKey }
   );
   const queueRemovals = mergeQueueRemovals(
     remote.queueRemovals,
@@ -1008,21 +1086,19 @@ function mergeSyncStatesConservatively(localInput, remoteInput) {
     local.videoProgress
   );
   const deletedLists = mergeDeletedLists(remote.deletedLists, local.deletedLists);
-  const lists = applyRemovalMarkersToLists(applyDeletedLists(
-    mergeLists(remote.lists, local.lists),
+  const lists = applyDeletedLists(
+    mergeLists(remote.lists, local.lists, base),
     deletedLists
-  ), {
-    queueRemovals,
-    deletedHistory,
-    deletedLists,
-    history,
-    videoProgress
-  });
+  );
+  if (!base) {
+    applyRemovalMarkersToLists(lists, { queueRemovals, deletedHistory, history, videoProgress });
+  }
   const current = findVideoInLists(lists, local.currentVideoId, local.currentListId);
   if (current) lists[current.listId].currentIndex = current.index;
   return sanitizeState({
+    pendingNotifications: local.pendingNotifications,
     lists,
-    listOrder: mergeListOrder(remote.listOrder, local.listOrder, lists),
+    listOrder: mergeOrderedIds(remote.listOrder, local.listOrder, base?.listOrder).filter((id) => lists[id]),
     currentListId: current?.listId ?? local.currentListId,
     currentVideoId: current ? local.currentVideoId : null,
     currentTabId: local.currentTabId,
@@ -1040,6 +1116,7 @@ function mergeRemoteSyncState(localInput, remoteInput, { replace = false } = {})
   const deletedLists = mergeDeletedLists(remote.deletedLists, replace ? {} : local.deletedLists);
   const merged = sanitizeState({
     ...remote,
+    pendingNotifications: local.pendingNotifications,
     lists: applyDeletedLists(deepClone(remote.lists), deletedLists),
     listOrder: remote.listOrder.filter((id) => !deletedLists[id]),
     deletedLists,
@@ -1079,12 +1156,13 @@ function mergeRemoteSyncState(localInput, remoteInput, { replace = false } = {})
 
 // src/store/state/sync.js
 var playlistMutationVersion = 0;
-var latestPlaylistMutationAt = 0;
 function notePlaylistSyncMutation(changedAt = Date.now()) {
   const normalizedAt = normalizeSyncTimestamp(changedAt) || Date.now();
   playlistMutationVersion += 1;
-  latestPlaylistMutationAt = Math.max(latestPlaylistMutationAt, normalizedAt);
   return { changedAt: normalizedAt, mutationVersion: playlistMutationVersion };
+}
+function getPlaylistMutationVersion() {
+  return playlistMutationVersion;
 }
 function isPlaylistSyncMutationCurrent(mutationVersion) {
   return mutationVersion === playlistMutationVersion;
@@ -1110,8 +1188,9 @@ async function readLocalSyncMeta() {
   const meta = stored?.[SYNC_LOCAL_META_STORAGE_KEY];
   return meta && typeof meta === "object" ? meta : {};
 }
-async function writeLocalSyncMeta(meta) {
+async function writeLocalSyncMeta(meta, payload = {}) {
   await storageSet("local", {
+    ...payload,
     [SYNC_LOCAL_META_STORAGE_KEY]: {
       ...meta,
       deviceId: typeof meta.deviceId === "string" && meta.deviceId ? meta.deviceId : createDeviceId()
@@ -1121,7 +1200,11 @@ async function writeLocalSyncMeta(meta) {
 async function scheduleSyncAlarm(dueAt) {
   if (typeof chrome === "undefined") return;
   if (chrome?.alarms?.create) {
-    chrome.alarms.create(SYNC_ALARM_NAME, { when: dueAt });
+    try {
+      await chrome.alarms.create(SYNC_ALARM_NAME, { when: dueAt });
+    } catch (error) {
+      console.warn("Playlist sync alarm unavailable", error);
+    }
   }
 }
 async function configurePlaylistSyncAccess() {
@@ -1130,16 +1213,27 @@ async function configurePlaylistSyncAccess() {
 async function resolveRemotePlaylistSyncState(localStateInput) {
   return { state: sanitizeState(localStateInput), imported: false };
 }
-async function recordImportedPlaylistSyncSnapshot(snapshot, stateInput, { force = false, pending = null } = {}) {
+async function readPlaylistBaseline() {
+  const stored = await storageGet("local", SYNC_BASELINE_STORAGE_KEY);
+  return stored[SYNC_BASELINE_STORAGE_KEY] || null;
+}
+function baselinePayload(snapshot) {
+  return { [SYNC_BASELINE_STORAGE_KEY]: {
+    ...makePlaylistBaseline(snapshot.state),
+    hash: snapshot.hash,
+    clock: snapshot.clock || {}
+  } };
+}
+async function recordImportedPlaylistSyncSnapshot(snapshot, stateInput, { force = false, pending = null, payload = {} } = {}) {
   if (!snapshot?.state) return;
   const now = Date.now();
   const state = sanitizeState(stateInput);
   const localHash = getSyncStateFingerprint(state);
   const remoteHash = typeof snapshot.hash === "string" ? snapshot.hash : "";
   const localMeta = await readLocalSyncMeta();
-  const remoteUpdatedAt = normalizeSyncTimestamp(snapshot.updatedAt);
+  const remoteUpdatedAt = normalizeSyncTimestamp(snapshot.updatedAt || snapshot.manifest?.updatedAt);
   const mergedNeedsPush = !force && (typeof pending === "boolean" ? pending : localHash !== remoteHash);
-  const flushAfter = mergedNeedsPush ? now + SYNC_DEBOUNCE_MS : null;
+  const flushAfter = mergedNeedsPush ? Math.min(localMeta.flushAfter || Infinity, now + SYNC_DEBOUNCE_MS) : null;
   const baselineUpdatedAt = force || !mergedNeedsPush ? remoteUpdatedAt || now : Math.max(
     normalizeSyncTimestamp(localMeta.localUpdatedAt),
     remoteUpdatedAt,
@@ -1150,18 +1244,18 @@ async function recordImportedPlaylistSyncSnapshot(snapshot, stateInput, { force 
     localUpdatedAt: baselineUpdatedAt,
     localHash,
     syncedUpdatedAt: baselineUpdatedAt,
-    syncedHash: localHash,
+    syncedHash: mergedNeedsPush ? remoteHash : localHash,
     remoteUpdatedAt,
     remoteHash,
     remoteDeviceId: snapshot.manifest?.deviceId || localMeta.remoteDeviceId || null,
     pending: mergedNeedsPush,
-    pendingSince: null,
+    pendingSince: mergedNeedsPush ? localMeta.pendingSince || now : null,
     flushAfter,
     lastError: null
-  });
+  }, { ...payload, ...baselinePayload(snapshot) });
   if (flushAfter) await scheduleSyncAlarm(flushAfter);
 }
-async function recordPushedPlaylistSyncSnapshot(snapshot) {
+async function recordPushedPlaylistSyncSnapshot(snapshot, superseded = false) {
   if (!snapshot?.state) return;
   const now = Date.now();
   const localHash = getSyncStateFingerprint(snapshot.state);
@@ -1169,19 +1263,20 @@ async function recordPushedPlaylistSyncSnapshot(snapshot) {
   const localMeta = await readLocalSyncMeta();
   await writeLocalSyncMeta({
     ...localMeta,
-    localUpdatedAt: normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
-    localHash,
+    localUpdatedAt: superseded ? localMeta.localUpdatedAt : normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
+    localHash: superseded ? localMeta.localHash || null : localHash,
     syncedUpdatedAt: normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
     syncedHash: remoteHash,
     remoteUpdatedAt: normalizeSyncTimestamp(snapshot.manifest?.updatedAt) || now,
     remoteHash,
     remoteDeviceId: snapshot.manifest?.deviceId || localMeta.remoteDeviceId || null,
-    pending: false,
-    pendingSince: null,
-    flushAfter: null,
-    lastWriteAt: now,
+    pending: superseded,
+    pendingSince: superseded ? localMeta.pendingSince || now : null,
+    flushAfter: superseded ? localMeta.flushAfter || now + SYNC_DEBOUNCE_MS : null,
+    lastWriteAt: snapshot.unchanged ? localMeta.lastWriteAt || null : now,
     lastError: null
-  });
+  }, baselinePayload(snapshot));
+  if (superseded) await scheduleSyncAlarm(localMeta.flushAfter || now + SYNC_DEBOUNCE_MS);
 }
 async function recordPlaylistSyncError(error) {
   const localMeta = await readLocalSyncMeta();
@@ -1218,19 +1313,20 @@ async function getPlaylistSyncStatus() {
     technicalOnly: false
   };
 }
-async function schedulePlaylistSync(stateInput, { immediate = false, changedAt = Date.now() } = {}) {
+async function schedulePlaylistSync(stateInput, { immediate = false, changedAt = Date.now(), payload = {} } = {}) {
   if (!hasChromeLocalStorage()) return;
   const localMeta = await readLocalSyncMeta();
   const now = normalizeSyncTimestamp(changedAt) || Date.now();
-  const dueAt = immediate ? now : now + SYNC_DEBOUNCE_MS;
+  const pendingSince = Math.min(localMeta.pendingSince || now, now);
+  const dueAt = immediate ? now : Math.min(now + SYNC_DEBOUNCE_MS, pendingSince + SYNC_RETRY_MS);
   await writeLocalSyncMeta({
     ...localMeta,
     localUpdatedAt: now,
     pending: true,
-    pendingSince: localMeta.pendingSince || now,
+    pendingSince,
     flushAfter: dueAt,
     lastError: null
-  });
+  }, payload);
   await scheduleSyncAlarm(dueAt);
 }
 async function writePendingPlaylistSync(stateInput = null, options = {}) {
@@ -1244,23 +1340,7 @@ async function writePendingPlaylistSync(stateInput = null, options = {}) {
   }
   const now = Date.now();
   const flushAfter = normalizeSyncTimestamp(localMeta.flushAfter);
-  const activeMutationDueAt = latestPlaylistMutationAt ? latestPlaylistMutationAt + SYNC_DEBOUNCE_MS : 0;
-  if (!force && activeMutationDueAt > now) {
-    await writeLocalSyncMeta({
-      ...localMeta,
-      localUpdatedAt: Math.max(
-        normalizeSyncTimestamp(localMeta.localUpdatedAt),
-        latestPlaylistMutationAt
-      ),
-      pending: true,
-      pendingSince: localMeta.pendingSince || latestPlaylistMutationAt,
-      flushAfter: activeMutationDueAt,
-      lastError: null
-    });
-    await scheduleSyncAlarm(activeMutationDueAt);
-    return { wrote: false, reason: "debounced" };
-  }
-  if (!force && flushAfter && flushAfter > now) {
+  if (!force && flushAfter > now && flushAfter <= now + SYNC_RETRY_MS) {
     await scheduleSyncAlarm(flushAfter);
     return { wrote: false, reason: "debounced" };
   }
@@ -1291,32 +1371,165 @@ async function writePendingPlaylistSync(stateInput = null, options = {}) {
   };
 }
 
-// src/store/state/syncImportDecision.js
-function resolvePlaylistImportDecision({
-  force = false,
-  localHasUserData = false,
-  mergePending = false,
-  remoteHash = "",
-  remoteUpdatedAt = 0,
-  status = {}
-} = {}) {
-  const localUpdatedAt = Number(status.localUpdatedAt) || 0;
-  const remoteChanged = remoteHash && remoteHash !== status.remoteHash && remoteHash !== status.localHash;
-  const shouldMerge = mergePending && status.pending && localHasUserData && remoteChanged;
-  const remoteIsNewerBaseline = !status.pending && remoteUpdatedAt > localUpdatedAt;
+// src/store/state/driveSyncPayload.js
+var DRIVE_SYNC_VERSION = 1;
+function encodePlaylistSnapshot(snapshot) {
+  if (!snapshot) return null;
   return {
-    shouldImport: force || !localHasUserData || shouldMerge || remoteIsNewerBaseline,
-    shouldMerge,
-    shouldReplace: force || !localHasUserData || !shouldMerge && remoteIsNewerBaseline
+    manifest: snapshot.manifest,
+    state: snapshot.state
   };
+}
+function encodePlaylistSnapshots(snapshots = []) {
+  return snapshots.slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT).map((snapshot) => encodePlaylistSnapshot(snapshot)).filter(Boolean);
+}
+function parseDrivePlaylistSnapshot(raw) {
+  if (!raw?.state?.lists?.default || !Array.isArray(raw.state.lists.default.queue) || raw.manifest?.version !== SYNC_FORMAT_VERSION || !raw.manifest.hash) return null;
+  const state = buildSyncState(raw.state);
+  const hash = getSyncStateFingerprint(state);
+  const manifest = raw.manifest && typeof raw.manifest === "object" ? raw.manifest : {};
+  if (manifest.hash !== hash) {
+    return null;
+  }
+  return {
+    manifest: { ...manifest, hash },
+    state,
+    updatedAt: normalizeSyncTimestamp(manifest.updatedAt),
+    hash
+  };
+}
+function parseDrivePayload(raw) {
+  if (!raw || typeof raw !== "object" || raw.version !== DRIVE_SYNC_VERSION) {
+    return null;
+  }
+  const playlist = parseDrivePlaylistSnapshot(raw.playlist);
+  if (!playlist) return null;
+  const playlistBackups = Array.isArray(raw.playlistBackups) ? raw.playlistBackups.map((item) => parseDrivePlaylistSnapshot(item)).filter(Boolean).slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT) : [];
+  const updatedAt = normalizeSyncTimestamp(raw.updatedAt) || normalizeSyncTimestamp(playlist.updatedAt);
+  return {
+    updatedAt,
+    deviceId: typeof raw.deviceId === "string" ? raw.deviceId : null,
+    playlist,
+    playlistBackups
+  };
+}
+function buildPlaylistBackups(remotePayload, nextPlaylistHash) {
+  const candidates = [
+    remotePayload?.playlist,
+    ...Array.isArray(remotePayload?.playlistBackups) ? remotePayload.playlistBackups : []
+  ].filter(Boolean);
+  const seenHashes = /* @__PURE__ */ new Set();
+  const backups = [];
+  candidates.forEach((snapshot) => {
+    const hash = typeof snapshot?.hash === "string" ? snapshot.hash : "";
+    if (!hash || hash === nextPlaylistHash || seenHashes.has(hash)) {
+      return;
+    }
+    seenHashes.add(hash);
+    backups.push(snapshot);
+  });
+  return backups.slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT);
+}
+
+// src/store/state/driveReplicas.js
+function covers(clock, other) {
+  return Object.entries(other || {}).every(([id, n]) => (clock?.[id] || 0) >= n);
+}
+function joinClocks(replicas) {
+  const result = {};
+  for (const { clock } of replicas) {
+    for (const [id, n] of Object.entries(clock)) result[id] = Math.max(result[id] || 0, n);
+  }
+  return result;
+}
+function advanceClock(payload, deviceId) {
+  const clock = { ...payload?.clock };
+  clock[deviceId] = (clock[deviceId] || 0) + 1;
+  return clock;
+}
+function combineReplicas(replicas) {
+  if (!replicas.length) return null;
+  const clock = joinClocks(replicas);
+  const heads = replicas.filter((item) => !replicas.some(
+    (other) => other !== item && covers(other.clock, item.clock) && !covers(item.clock, other.clock)
+  ));
+  heads.sort((a, b) => {
+    const left = a.deviceId || a.playlist.hash;
+    const right = b.deviceId || b.playlist.hash;
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  let result = heads[0];
+  for (const branch of heads.slice(1)) {
+    if (branch.playlist.hash === result.playlist.hash) continue;
+    const previous = [result.playlist, ...result.playlistBackups];
+    const incoming = [branch.playlist, ...branch.playlistBackups];
+    const shared = previous.find((item) => incoming.some((other) => other.hash === item.hash));
+    const state = mergeSyncStatesConservatively(
+      branch.playlist.state,
+      result.playlist.state,
+      shared ? makePlaylistBaseline(shared.state) : null
+    );
+    const updatedAt = Math.max(result.updatedAt, branch.updatedAt);
+    const playlist = buildSyncSnapshot(state, { updatedAt });
+    result = {
+      updatedAt,
+      deviceId: null,
+      playlist: { ...playlist, updatedAt },
+      playlistBackups: buildPlaylistBackups({
+        playlist: result.playlist,
+        playlistBackups: [branch.playlist, ...result.playlistBackups, ...branch.playlistBackups]
+      }, playlist.hash)
+    };
+  }
+  return { ...result, clock, playlist: { ...result.playlist, clock } };
+}
+
+// src/store/state/syncImportDecision.js
+function resolvePlaylistImport({
+  local,
+  snapshot,
+  status,
+  baseline,
+  backups = [],
+  force,
+  mergePending
+}) {
+  if (!force && baseline?.clock && !covers(snapshot.clock, baseline.clock)) {
+    return { reason: "incomplete-drive-state" };
+  }
+  if (!force && snapshot.hash === status.remoteHash && baseline && covers(baseline.clock, snapshot.clock)) {
+    return { reason: status.pending ? "local-pending" : "unchanged" };
+  }
+  const ancestor = [snapshot, ...backups].find((item) => item.hash === status.remoteHash);
+  const base = baseline?.hash === status.remoteHash ? baseline : ancestor ? makePlaylistBaseline(ancestor.state) : null;
+  const localHash = playlistContentHash(local);
+  const remoteHash = playlistContentHash(snapshot.state);
+  const localChanged = base ? base.contentHash !== localHash : !status.syncedHash || status.syncedHash !== getSyncStateFingerprint(local);
+  const pending = !force && localHash !== remoteHash && localChanged && (status.pending || !status.remoteHash && hasSyncableUserData(local));
+  if (pending && !mergePending) return { reason: "local-pending" };
+  const state = pending ? mergeSyncStatesConservatively(local, snapshot.state, base) : mergeRemoteSyncState(local, snapshot.state, { replace: true });
+  for (const [id, list] of Object.entries(state.lists)) {
+    const old = local.lists[id];
+    if (old && old.revision === list.revision && JSON.stringify(old.queue) !== JSON.stringify(list.queue)) list.revision++;
+  }
+  return { state, pending: pending && playlistContentHash(state) !== remoteHash };
 }
 
 // src/store/state/storage.js
-function getPlaylistContentFingerprint(state) {
-  const snapshot = deepClone(state || {});
-  snapshot.currentListId = null;
-  snapshot.currentVideoId = null;
-  return getSyncStateFingerprint(snapshot);
+function portableRevision(state) {
+  return JSON.stringify([
+    state.listOrder,
+    state.listOrder.map((id) => {
+      const list = state.lists[id];
+      return [list?.revision, list?.name, list?.freeze];
+    }),
+    state.history,
+    state.deletedHistory,
+    state.deletedLists,
+    state.queueRemovals,
+    state.autoCollect,
+    state.videoProgress
+  ]);
 }
 var memoryState = null;
 var memoryStorageArea = null;
@@ -1432,7 +1645,7 @@ function prepareStorageWrite(state) {
   };
   return { payload, listContents };
 }
-async function persistState(state, { scheduleSync = true, forceListWrite = false } = {}) {
+async function persistState(state, { scheduleSync = true, forceListWrite = false, commitImport = null } = {}) {
   if (!hasChromeStorage()) {
     memoryState = deepClone(state);
     return state;
@@ -1448,24 +1661,27 @@ async function persistState(state, { scheduleSync = true, forceListWrite = false
   Object.entries(listContents).forEach(([id, content]) => {
     const previous = previousLists[id];
     const next = state.lists[id];
-    const contentChanged = forceListWrite || !scheduleSync || !previous || Number(previous.revision) !== Number(next?.revision);
+    const contentChanged = forceListWrite || commitImport || !previous || Number(previous.revision) !== Number(next?.revision);
     if (contentChanged) {
       payload[getListStorageKey(id)] = content;
     }
   });
   const nextListIds = Object.keys(listContents);
   const toRemove = Object.keys(previousLists).filter((id) => !nextListIds.includes(id)).map(getListStorageKey);
-  await chrome.storage.local.set(payload);
+  if (commitImport) {
+    await commitImport(payload);
+  } else if (scheduleSync) {
+    await schedulePlaylistSync(state, { payload });
+    notePlaylistSyncMutation();
+  } else {
+    await chrome.storage.local.set(payload);
+  }
   memoryState = deepClone(state);
   memoryStorageArea = chrome.storage.local;
   if (toRemove.length) {
     await chrome.storage.local.remove(toRemove).catch((err) => {
       console.warn("Failed to clean up obsolete list storage", err);
     });
-  }
-  if (scheduleSync) {
-    const activity = notePlaylistSyncMutation();
-    await schedulePlaylistSync(state, { changedAt: activity.changedAt });
   }
   return state;
 }
@@ -1476,12 +1692,13 @@ async function getState() {
 async function mutateState(mutator) {
   return enqueueStateWrite(async () => {
     const current = await getState();
+    const before = portableRevision(current);
     const updated = await Promise.resolve(mutator(current));
     if (!updated || typeof updated !== "object") {
       throw new TypeError("State mutator must return updated state");
     }
     const sanitized = sanitizeState(updated);
-    await persistState(sanitized);
+    await persistState(sanitized, { scheduleSync: before !== portableRevision(sanitized) });
     return sanitized;
   });
 }
@@ -1490,53 +1707,54 @@ async function buildLocalPlaylistSyncSnapshot(deviceId, options = {}) {
     const localRaw = await loadRawState({ checkRemoteSync: false });
     const status = await getPlaylistSyncStatus();
     const updatedAt = normalizeSyncTimestamp(options.updatedAt) || normalizeSyncTimestamp(status.localUpdatedAt) || Date.now();
-    return buildSyncSnapshot(localRaw, {
-      deviceId,
-      ...options,
-      updatedAt
-    });
+    return {
+      ...buildSyncSnapshot(localRaw, { deviceId, ...options, updatedAt }),
+      mutationVersion: getPlaylistMutationVersion()
+    };
   });
 }
-async function importPlaylistSyncSnapshot(snapshot, { force = false, mergePending = false } = {}) {
+function finishPlaylistUpload(snapshot) {
+  return enqueueStateWrite(async () => {
+    const superseded = !isPlaylistSyncMutationCurrent(snapshot.mutationVersion);
+    await recordPushedPlaylistSyncSnapshot(snapshot, superseded);
+    return superseded;
+  });
+}
+function failPlaylistUpload(error) {
+  return enqueueStateWrite(() => recordPlaylistSyncError(error));
+}
+function importPlaylistSyncSnapshot(snapshot, { force = false, mergePending = false, backups = [], expectedVersion = null } = {}) {
   return enqueueStateWrite(async () => {
     if (!snapshot?.state) return { imported: false, reason: "invalid-snapshot" };
-    const localRaw = await loadLocalRawState();
+    const local = sanitizeState(await loadLocalRawState());
     const status = await getPlaylistSyncStatus();
-    const remoteUpdatedAt = Number(snapshot.updatedAt) || 0;
-    const remoteHash = typeof snapshot.hash === "string" && snapshot.hash ? snapshot.hash : getSyncStateFingerprint(snapshot.state);
-    const localHasUserData = hasSyncableUserData(localRaw);
-    const localFingerprint = getSyncStateFingerprint(localRaw);
-    const localContentFingerprint = getPlaylistContentFingerprint(localRaw);
-    const remoteContentFingerprint = getPlaylistContentFingerprint(snapshot.state);
-    const effectiveStatus = status.pending && status.syncedHash && (localFingerprint === status.syncedHash || localContentFingerprint === remoteContentFingerprint) ? { ...status, pending: false } : status;
-    const decision = resolvePlaylistImportDecision({
+    const baseline = await readPlaylistBaseline();
+    const versionChanged = expectedVersion !== null && !isPlaylistSyncMutationCurrent(expectedVersion);
+    if (versionChanged && force) return { imported: false, reason: "newer-local-changes" };
+    const remote = { ...snapshot, hash: snapshot.hash || getSyncStateFingerprint(snapshot.state) };
+    const decision = resolvePlaylistImport({
+      local,
+      snapshot: remote,
+      status,
+      baseline,
+      backups,
       force,
-      localHasUserData,
-      mergePending,
-      remoteHash,
-      remoteUpdatedAt,
-      status: effectiveStatus
+      mergePending
     });
-    const shouldImport = decision.shouldImport;
-    if (!shouldImport) {
-      return {
-        imported: false,
-        reason: effectiveStatus.pending ? "local-pending" : "local-newer"
-      };
-    }
-    if (force && typeof chrome !== "undefined" && chrome?.storage?.local) {
-      await chrome.storage.local.set({ playlistBeforeReplacement: {
-        savedAt: Date.now(),
-        state: localRaw
-      } });
-    }
-    const nextState = decision.shouldReplace ? mergeRemoteSyncState(localRaw, snapshot.state, { replace: force }) : mergeSyncStatesConservatively(localRaw, snapshot.state);
-    await persistState(nextState, { scheduleSync: false });
-    await recordImportedPlaylistSyncSnapshot(snapshot, nextState, {
-      force,
-      pending: decision.shouldMerge
+    if (!decision.state) return { imported: false, reason: decision.reason };
+    const next = decision.state;
+    await persistState(next, {
+      scheduleSync: false,
+      commitImport(payload) {
+        if (force) payload.playlistBeforeReplacement = { savedAt: Date.now(), state: local };
+        return recordImportedPlaylistSyncSnapshot(remote, next, {
+          force,
+          pending: decision.pending,
+          payload
+        });
+      }
     });
-    return { imported: true, state: sanitizeState(nextState) };
+    return { imported: true, state: next, pending: decision.pending };
   });
 }
 async function getPlaylistSyncStorageStatus() {
@@ -1547,66 +1765,6 @@ async function flushPendingPlaylistSync(options = {}) {
     const localRaw = await loadRawState({ checkRemoteSync: false });
     return writePendingPlaylistSync(localRaw, options);
   });
-}
-
-// src/store/state/driveSyncPayload.js
-var DRIVE_SYNC_VERSION = 1;
-function encodePlaylistSnapshot(snapshot) {
-  if (!snapshot) return null;
-  return {
-    manifest: snapshot.manifest,
-    state: snapshot.state
-  };
-}
-function encodePlaylistSnapshots(snapshots = []) {
-  return snapshots.slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT).map((snapshot) => encodePlaylistSnapshot(snapshot)).filter(Boolean);
-}
-function parseDrivePlaylistSnapshot(raw) {
-  if (!raw || typeof raw !== "object" || !raw.state) return null;
-  const state = buildSyncState(raw.state);
-  const hash = getSyncStateFingerprint(state);
-  const manifest = raw.manifest && typeof raw.manifest === "object" ? raw.manifest : {};
-  if (typeof manifest.hash === "string" && manifest.hash && manifest.hash !== hash) {
-    return null;
-  }
-  return {
-    manifest: { ...manifest, hash },
-    state,
-    updatedAt: normalizeSyncTimestamp(manifest.updatedAt),
-    hash
-  };
-}
-function parseDrivePayload(raw) {
-  if (!raw || typeof raw !== "object" || raw.version !== DRIVE_SYNC_VERSION) {
-    return null;
-  }
-  const playlist = parseDrivePlaylistSnapshot(raw.playlist);
-  if (!playlist) return null;
-  const playlistBackups = Array.isArray(raw.playlistBackups) ? raw.playlistBackups.map((item) => parseDrivePlaylistSnapshot(item)).filter(Boolean).slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT) : [];
-  const updatedAt = normalizeSyncTimestamp(raw.updatedAt) || normalizeSyncTimestamp(playlist.updatedAt);
-  return {
-    updatedAt,
-    deviceId: typeof raw.deviceId === "string" ? raw.deviceId : null,
-    playlist,
-    playlistBackups
-  };
-}
-function buildPlaylistBackups(remotePayload, nextPlaylistHash) {
-  const candidates = [
-    remotePayload?.playlist,
-    ...Array.isArray(remotePayload?.playlistBackups) ? remotePayload.playlistBackups : []
-  ].filter(Boolean);
-  const seenHashes = /* @__PURE__ */ new Set();
-  const backups = [];
-  candidates.forEach((snapshot) => {
-    const hash = typeof snapshot?.hash === "string" ? snapshot.hash : "";
-    if (!hash || hash === nextPlaylistHash || seenHashes.has(hash)) {
-      return;
-    }
-    seenHashes.add(hash);
-    backups.push(snapshot);
-  });
-  return backups.slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT);
 }
 
 // src/auth.js
@@ -1677,6 +1835,8 @@ function getToken({ interactive = true } = {}) {
 }
 
 // src/store/state/driveClient.js
+var REPLICA_PREFIX = "ytautoplaylist-device-";
+var cache = /* @__PURE__ */ new Map();
 var DRIVE_API = "https://www.googleapis.com/drive/v3";
 var DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 function formatDriveError(status, textValue) {
@@ -1692,13 +1852,14 @@ function formatDriveError(status, textValue) {
 }
 async function driveFetch(url, init = {}, { interactive = false, shouldContinue = null } = {}) {
   const token = await getToken({ interactive });
+  const signal = AbortSignal.timeout(25e3);
   if (typeof shouldContinue === "function" && !shouldContinue()) {
     const error = new Error("Playlist sync superseded by newer local changes");
     error.code = "SYNC_SUPERSEDED";
     throw error;
   }
   const headers = { ...init.headers || {}, Authorization: `Bearer ${token}` };
-  let response = await fetch(url, { ...init, headers });
+  let response = await fetch(url, { ...init, headers, signal });
   if (response.status === 401) {
     await clearToken();
     const refreshed = await getToken({ interactive });
@@ -1709,6 +1870,7 @@ async function driveFetch(url, init = {}, { interactive = false, shouldContinue 
     }
     response = await fetch(url, {
       ...init,
+      signal,
       headers: { ...headers, Authorization: `Bearer ${refreshed}` }
     });
   }
@@ -1721,29 +1883,67 @@ async function driveFetch(url, init = {}, { interactive = false, shouldContinue 
   }
   return response;
 }
-async function findDriveFile({ interactive = false } = {}) {
+async function listDriveFiles(interactive) {
   const params = new URLSearchParams({
     spaces: "appDataFolder",
-    fields: "files(id,name,modifiedTime)",
-    q: `name='${DRIVE_SYNC_FILE_NAME}' and trashed=false`
+    fields: "nextPageToken,incompleteSearch,files(id,name,modifiedTime,version)",
+    q: `(name='${DRIVE_SYNC_FILE_NAME}' or name contains '${REPLICA_PREFIX}') and trashed=false`
   });
-  const response = await driveFetch(`${DRIVE_API}/files?${params}`, {}, { interactive });
-  const data = await response.json();
-  return Array.isArray(data.files) && data.files.length ? data.files[0] : null;
+  const files = [];
+  do {
+    const response = await driveFetch(`${DRIVE_API}/files?${params}`, { cache: "no-store" }, { interactive });
+    const page = await response.json();
+    if (!Array.isArray(page.files) || page.incompleteSearch) throw new Error("incomplete-drive-state");
+    files.push(...page.files);
+    if (!page.nextPageToken) break;
+    params.set("pageToken", page.nextPageToken);
+  } while (params.has("pageToken"));
+  return files.sort((a, b) => Date.parse(b.modifiedTime) - Date.parse(a.modifiedTime) || String(a.id).localeCompare(String(b.id)));
 }
-async function readDrivePayload({ interactive = false } = {}) {
-  const file = await findDriveFile({ interactive });
-  if (!file?.id) return { file: null, payload: null };
+function replicaName(deviceId) {
+  return `${REPLICA_PREFIX}${deviceId}.json`;
+}
+async function readReplica(file, interactive) {
+  const cached = cache.get(file.id);
+  if (file.version && cached?.version === file.version) return cached.payload;
   const response = await driveFetch(
     `${DRIVE_API}/files/${encodeURIComponent(file.id)}?alt=media`,
-    {},
+    { cache: "no-store" },
     { interactive }
   );
-  return { file, payload: parseDrivePayload(await response.json()) };
+  const raw = await response.json();
+  const payload = parseDrivePayload(raw);
+  if (!payload) throw new Error("invalid-drive-snapshot");
+  if (file.name === DRIVE_SYNC_FILE_NAME) {
+    payload.clock = { [`legacy_${file.id}`]: Number(file.version) || 1 };
+  } else {
+    if (file.name !== replicaName(payload.deviceId) || !raw.clock?.[payload.deviceId] || !Object.entries(raw.clock).every(([id, n]) => /^(drive|legacy)_[\w-]+$/.test(id) && Number.isSafeInteger(n) && n > 0)) {
+      throw new Error("invalid-drive-replica");
+    }
+    payload.clock = raw.clock;
+  }
+  if (file.version) cache.set(file.id, { version: file.version, payload });
+  return payload;
+}
+async function readDrivePayload({ interactive = false, deviceId, knownFiles } = {}) {
+  const files = await listDriveFiles(interactive);
+  const legacy = files.find((file) => file.name === DRIVE_SYNC_FILE_NAME);
+  const active = files.filter((file) => file === legacy || file.name?.startsWith(REPLICA_PREFIX));
+  const signature = active.length && active.every((file) => file.version) ? JSON.stringify(active.map((file) => [file.id, file.version])) : null;
+  if (signature && signature === knownFiles) return { unchanged: true };
+  const replicas = await Promise.all(active.map((file) => readReplica(file, interactive)));
+  return {
+    signature,
+    file: active[0] || null,
+    ownFile: active.find((file) => file.name === replicaName(deviceId)) || null,
+    payload: combineReplicas(replicas)
+  };
 }
 async function writeDrivePayload(payload, { interactive = true, existing = null, shouldContinue = null } = {}) {
-  const existingFile = existing || await findDriveFile({ interactive });
-  const metadata = existingFile?.id ? { name: DRIVE_SYNC_FILE_NAME } : { name: DRIVE_SYNC_FILE_NAME, parents: ["appDataFolder"] };
+  const existingFile = existing;
+  const name = replicaName(payload.deviceId);
+  if (existingFile && existingFile.name !== name) throw new Error("wrong-drive-replica");
+  const metadata = existingFile?.id ? { name } : { name, parents: ["appDataFolder"] };
   const boundary = `yta_drive_sync_${Date.now()}`;
   const body = [
     `--${boundary}`,
@@ -1772,12 +1972,6 @@ async function writeDrivePayload(payload, { interactive = true, existing = null,
 }
 
 // src/store/state/driveSync.js
-function playlistContentHash(state) {
-  const copy = JSON.parse(JSON.stringify(state || {}));
-  copy.currentListId = null;
-  copy.currentVideoId = null;
-  return JSON.stringify(copy.lists || {}) + JSON.stringify(copy.history || []) + JSON.stringify(copy.deletedHistory || []);
-}
 function hasChromeStorage2() {
   return typeof chrome !== "undefined" && chrome?.storage?.local;
 }
@@ -1828,29 +2022,43 @@ async function pushLocalDriveSync({
   force = false,
   expectedMutationVersion = null
 } = {}) {
+  if (expectedMutationVersion !== null && !isPlaylistSyncMutationCurrent(expectedMutationVersion)) {
+    return { pushed: false, skipped: true, reason: "newer-local-changes" };
+  }
   const meta = await readLocalMeta();
   const deviceId = await ensureDeviceId(meta);
+  let playlistImported = false;
   try {
-    const remote = await readDrivePayload({ interactive });
-    let playlist = await buildLocalPlaylistSyncSnapshot(deviceId);
-    const playlistStatus = await getPlaylistSyncStatus();
-    const remoteHash = remote.payload?.playlist?.hash || "";
-    const knownRemoteHash = typeof playlistStatus.remoteHash === "string" ? playlistStatus.remoteHash : "";
-    if (!force && remoteHash && remoteHash !== knownRemoteHash && remoteHash !== playlist.hash) {
-      const imported = await importPlaylistSyncSnapshot(remote.payload.playlist, {
-        mergePending: true
-      });
-      if (!imported.imported) {
-        if (playlistContentHash(playlist.state) === playlistContentHash(remote.payload.playlist.state)) {
-          return { pushed: false, skipped: true, reason: "runtime-only-local-change" };
-        }
-        return { pushed: false, skipped: true, reason: imported.reason || "local-newer" };
-      }
-      playlist = await buildLocalPlaylistSyncSnapshot(deviceId);
+    const remote = await readDrivePayload({ interactive, deviceId });
+    const baseline = await readPlaylistBaseline();
+    if (!covers(remote.payload?.clock, baseline?.clock)) {
+      throw new Error("incomplete-drive-state");
     }
+    if (!force && remote.payload) {
+      const imported = await importPlaylistSyncSnapshot(remote.payload.playlist, {
+        mergePending: true,
+        backups: remote.payload.playlistBackups
+      });
+      playlistImported = imported.imported;
+      if (!imported.imported && !["unchanged", "local-pending"].includes(imported.reason)) {
+        throw new Error(imported.reason);
+      }
+    }
+    const playlist = await buildLocalPlaylistSyncSnapshot(deviceId);
+    const expectedVersion = playlist.mutationVersion;
+    if (!force && remote.payload && playlistContentHash(remote.payload.playlist.state) === playlistContentHash(playlist.state)) {
+      const superseded2 = await finishPlaylistUpload({
+        ...remote.payload.playlist,
+        mutationVersion: expectedVersion,
+        unchanged: true
+      });
+      return { pushed: false, playlistImported, skipped: true, reason: "unchanged", superseded: superseded2 };
+    }
+    playlist.clock = advanceClock(remote.payload, deviceId);
     const payload = {
       version: DRIVE_SYNC_VERSION,
       updatedAt: playlist.manifest.updatedAt,
+      clock: playlist.clock,
       deviceId,
       playlist: encodePlaylistSnapshot(playlist),
       playlistBackups: encodePlaylistSnapshots(
@@ -1859,18 +2067,17 @@ async function pushLocalDriveSync({
     };
     const file = await writeDrivePayload(payload, {
       interactive,
-      existing: remote.file,
-      shouldContinue: expectedMutationVersion === null ? null : () => isPlaylistSyncMutationCurrent(expectedMutationVersion)
+      existing: remote.ownFile,
+      shouldContinue: () => isPlaylistSyncMutationCurrent(expectedVersion)
     });
     const now = Date.now();
-    const superseded = expectedMutationVersion !== null && !isPlaylistSyncMutationCurrent(expectedMutationVersion);
-    if (!superseded) {
-      await recordPushedPlaylistSyncSnapshot(playlist);
-    }
+    const superseded = await finishPlaylistUpload(playlist);
     await writeLocalMeta({
       ...meta,
       deviceId,
+      importedFiles: null,
       fileId: file.id,
+      remoteHash: payload.playlist.manifest.hash,
       remoteUpdatedAt: payload.updatedAt,
       remoteDeviceId: deviceId,
       remoteAvailable: true,
@@ -1881,16 +2088,17 @@ async function pushLocalDriveSync({
     });
     return {
       pushed: true,
+      playlistImported,
       updatedAt: payload.updatedAt,
       superseded
     };
   } catch (err) {
     if (err?.code === "SYNC_SUPERSEDED") {
-      return { pushed: false, skipped: true, reason: "newer-local-changes" };
+      return { pushed: false, playlistImported, skipped: true, reason: "newer-local-changes" };
     }
-    await recordPlaylistSyncError(err);
+    await failPlaylistUpload(err);
     await writeLocalMeta({ ...meta, deviceId, lastError: err.message });
-    return { pushed: false, reason: err.message };
+    return { pushed: false, playlistImported, reason: err.message };
   }
 }
 function importDriveSync(options = {}) {
@@ -1904,16 +2112,34 @@ async function importDriveSyncInternal({
   const meta = await readLocalMeta();
   const deviceId = await ensureDeviceId(meta);
   try {
-    const { file, payload } = await readDrivePayload({ interactive });
-    if (!payload) return { imported: false, reason: "no-drive-remote" };
+    const expectedVersion = getPlaylistMutationVersion();
+    const { file, payload, signature, unchanged } = await readDrivePayload({
+      interactive,
+      deviceId,
+      knownFiles: !force && mergePending ? meta.importedFiles : null
+    });
+    if (unchanged) {
+      await writeLocalMeta({ ...meta, deviceId, lastReadAt: Date.now(), lastError: null });
+      return { imported: false, reason: "unchanged" };
+    }
+    if (!payload) {
+      if ((await readPlaylistBaseline())?.hash) throw new Error("incomplete-drive-state");
+      await writeLocalMeta({ ...meta, deviceId, lastReadAt: Date.now(), lastError: null });
+      return { imported: false, reason: "no-drive-remote" };
+    }
     const playlist = payload.playlist ? await importPlaylistSyncSnapshot(payload.playlist, {
       force,
-      mergePending
+      mergePending,
+      backups: payload.playlistBackups,
+      expectedVersion
     }) : { imported: false };
+    if (playlist.reason === "incomplete-drive-state") throw new Error(playlist.reason);
     await writeLocalMeta({
       ...meta,
       deviceId,
+      importedFiles: playlist.imported || playlist.reason === "unchanged" ? signature : null,
       fileId: file?.id || meta.fileId || null,
+      remoteHash: payload.playlist.manifest.hash,
       remoteUpdatedAt: payload.updatedAt,
       remoteDeviceId: payload.deviceId,
       remoteAvailable: true,
@@ -1924,6 +2150,7 @@ async function importDriveSyncInternal({
     return {
       imported: Boolean(playlist.imported),
       playlistImported: Boolean(playlist.imported),
+      pending: Boolean(playlist.pending),
       reason: playlist.reason || null,
       settingsImported: false,
       updatedAt: payload.updatedAt,
@@ -1945,7 +2172,8 @@ async function restoreDrivePlaylistBackupInternal({
   const meta = await readLocalMeta();
   const deviceId = await ensureDeviceId(meta);
   try {
-    const remote = await readDrivePayload({ interactive });
+    const expectedVersion = getPlaylistMutationVersion();
+    const remote = await readDrivePayload({ interactive, deviceId });
     const payload = remote.payload;
     const backups = Array.isArray(payload?.playlistBackups) ? payload.playlistBackups : [];
     const index = hash ? backups.findIndex((snapshot) => snapshot.hash === hash) : Math.max(0, Math.trunc(Number(offset) || 1) - 1);
@@ -1958,7 +2186,9 @@ async function restoreDrivePlaylistBackupInternal({
       updatedAt: Date.now()
     });
     const remainingBackups = backups.filter((_, itemIndex) => itemIndex !== index);
+    restored.clock = advanceClock(payload, deviceId);
     const nextPayload = {
+      clock: restored.clock,
       version: DRIVE_SYNC_VERSION,
       updatedAt: restored.manifest.updatedAt,
       deviceId,
@@ -1975,22 +2205,21 @@ async function restoreDrivePlaylistBackupInternal({
     };
     const file = await writeDrivePayload(nextPayload, {
       interactive,
-      existing: remote.file
+      existing: remote.ownFile,
+      shouldContinue: () => isPlaylistSyncMutationCurrent(expectedVersion)
     });
-    await importPlaylistSyncSnapshot(
-      {
-        state: restored.state,
-        hash: restored.hash,
-        updatedAt: restored.manifest.updatedAt,
-        manifest: restored.manifest
-      },
-      { force: true }
+    const imported = await importPlaylistSyncSnapshot(
+      restored,
+      { force: true, expectedVersion }
     );
+    if (!imported.imported) throw new Error(imported.reason);
     const now = Date.now();
     await writeLocalMeta({
       ...meta,
       deviceId,
+      importedFiles: null,
       fileId: file.id,
+      remoteHash: restored.hash,
       remoteUpdatedAt: nextPayload.updatedAt,
       remoteDeviceId: deviceId,
       remoteAvailable: true,
@@ -2006,16 +2235,20 @@ async function restoreDrivePlaylistBackupInternal({
       playlistBackupCount: nextPayload.playlistBackups.length
     };
   } catch (err) {
-    await recordPlaylistSyncError(err);
+    await failPlaylistUpload(err);
     await writeLocalMeta({ ...meta, deviceId, lastError: err.message });
     return { restored: false, reason: err.message };
   }
 }
-async function getDriveSyncStatus({ refreshRemote = false } = {}) {
+function getDriveSyncStatus({ refreshRemote = false } = {}) {
+  return refreshRemote ? serializeDriveOperation(() => readDriveStatus(true)) : readDriveStatus(false);
+}
+async function readDriveStatus(refreshRemote) {
   const meta = await readLocalMeta();
   if (!refreshRemote) {
     return {
       remoteAvailable: Boolean(meta.remoteAvailable || meta.remoteUpdatedAt),
+      remoteHash: meta.remoteHash || null,
       remoteUpdatedAt: normalizeSyncTimestamp(meta.remoteUpdatedAt),
       remoteDeviceId: meta.remoteDeviceId || null,
       playlistBackupCount: Number(meta.playlistBackupCount) || 0,
@@ -2031,6 +2264,7 @@ async function getDriveSyncStatus({ refreshRemote = false } = {}) {
       ...meta,
       fileId: file?.id || meta.fileId || null,
       remoteAvailable: Boolean(payload),
+      remoteHash: payload?.playlist?.hash || null,
       remoteUpdatedAt: normalizeSyncTimestamp(payload?.updatedAt),
       remoteDeviceId: payload?.deviceId || meta.remoteDeviceId || null,
       playlistBackupCount: payload?.playlistBackups?.length || 0,
@@ -2039,6 +2273,7 @@ async function getDriveSyncStatus({ refreshRemote = false } = {}) {
     });
     return {
       remoteAvailable: Boolean(payload),
+      remoteHash: payload?.playlist?.hash || null,
       remoteUpdatedAt: normalizeSyncTimestamp(payload?.updatedAt),
       playlistRemoteUpdatedAt: normalizeSyncTimestamp(payload?.playlist?.updatedAt),
       settingsRemoteUpdatedAt: 0,
@@ -2288,7 +2523,7 @@ async function ensureDeviceId2(meta = null) {
 }
 async function scheduleAlarm(dueAt) {
   if (typeof chrome !== "undefined" && chrome?.alarms?.create) {
-    chrome.alarms.create(SYNC_ALARM_NAME, { when: dueAt });
+    chrome.alarms.create(SETTINGS_SYNC_ALARM_NAME, { when: dueAt });
   }
 }
 function isSettingsSyncStorageChange(changes = {}) {
@@ -2369,7 +2604,7 @@ async function flushPendingSettingsSync({ force = false } = {}) {
   }
   const remoteFromOther = remote && remote.manifest?.deviceId !== deviceId;
   const baseHash = typeof meta.baseRemoteHash === "string" ? meta.baseRemoteHash : null;
-  const conflict = !force && remoteFromOther && (!baseHash || remote.hash !== baseHash);
+  const conflict = remoteFromOther && (!baseHash || remote.hash !== baseHash);
   const filtersToWrite = conflict ? mergeFiltersConservatively(localFilters, remote.filters) : localFilters;
   const updatedAt = conflict ? now : normalizeSyncTimestamp(meta.localUpdatedAt) || now;
   let snapshot;
@@ -2417,6 +2652,11 @@ async function flushPendingSettingsSync({ force = false } = {}) {
 }
 async function pushLocalSettingsSyncNow() {
   const filters = await readLocalSettingsFilters();
+  const meta = await readLocalMeta2();
+  if (!meta.pending && meta.syncedHash === settingsFingerprint(filters)) {
+    const imported = await importRemoteSettingsSync();
+    if (imported.reason !== "no-remote") return { ...imported, pushed: false };
+  }
   await scheduleSettingsSync(filters, { immediate: true });
   const result = await flushPendingSettingsSync({ force: true });
   return { ...result, pushed: Boolean(result?.wrote) };
@@ -2433,8 +2673,7 @@ async function resolveRemoteSettingsSyncFilters(localFiltersInput) {
   if (!remote) {
     return { filters: localFilters, imported: false };
   }
-  const localUpdatedAt = normalizeSyncTimestamp(meta.localUpdatedAt);
-  const shouldImport = !meta.pending && (localUpdatedAt <= 0 || remote.updatedAt > localUpdatedAt);
+  const shouldImport = !meta.pending && remote.hash !== meta.syncedHash;
   if (!shouldImport) {
     await writeLocalMeta2({ ...meta, remoteHash: remote.hash, remoteUpdatedAt: remote.updatedAt });
     return { filters: localFilters, imported: false };
@@ -2459,17 +2698,17 @@ async function importRemoteSettingsSync({ force = false } = {}) {
   const remote = await readRemoteSettingsSyncSnapshot();
   if (!remote) return { imported: false, reason: "no-remote" };
   const meta = await readLocalMeta2();
-  const localUpdatedAt = normalizeSyncTimestamp(meta.localUpdatedAt);
-  const shouldImport = force || !meta.pending || remote.updatedAt > localUpdatedAt;
+  if (!force && remote.hash === meta.syncedHash) return { imported: false, reason: "unchanged" };
+  const shouldImport = force || !meta.pending;
   if (!shouldImport) return { imported: false, reason: "local-pending" };
-  const filters = force ? remote.filters : mergeFiltersConservatively(localFilters, remote.filters);
+  const filters = force || meta.syncedHash ? remote.filters : mergeFiltersConservatively(localFilters, remote.filters);
   await writeLocalSettingsFilters(filters);
   await writeLocalMeta2({
     ...meta,
     localHash: settingsFingerprint(filters),
-    localUpdatedAt: force ? remote.updatedAt : Date.now(),
-    syncedHash: force ? remote.hash : settingsFingerprint(filters),
-    syncedUpdatedAt: force ? remote.updatedAt : Date.now(),
+    localUpdatedAt: remote.updatedAt,
+    syncedHash: remote.hash,
+    syncedUpdatedAt: remote.updatedAt,
     remoteHash: remote.hash,
     remoteUpdatedAt: remote.updatedAt,
     baseRemoteHash: null,
@@ -2871,6 +3110,9 @@ async function appendVideos(entries, listId, { skipSeen = false } = {}) {
     const existingIds = new Set(list.queue.map((item) => item.id));
     if (skipSeen && list.id === DEFAULT_LIST_ID) {
       for (const id of state2.autoCollect.seenIds) existingIds.add(id);
+      for (const removal of state2.queueRemovals) {
+        if (!removal.listId || removal.listId === list.id) existingIds.add(removal.id);
+      }
     }
     const incoming = [];
     for (const entry of entries) {
@@ -3186,7 +3428,7 @@ function appendMissingVideos(state, source, target) {
   const appendedIds = [];
   for (const entry of source.queue) {
     if (!existingIds.has(entry.id)) {
-      target.queue.push(entry);
+      target.queue.push({ ...entry, addedAt: Date.now() });
       existingIds.add(entry.id);
       appendedIds.push(entry.id);
     }
@@ -3336,6 +3578,10 @@ async function moveAllVideos(sourceListId, targetListId) {
       state.currentVideoId = null;
     }
     const sourceWasDefault = sourceListId === DEFAULT_LIST_ID;
+    const removedAt = Date.now();
+    for (const entry of source.queue) {
+      appendQueueRemoval(state, entry, source.id, { removedAt });
+    }
     source.queue = [];
     source.currentIndex = null;
     bumpListRevision(source);
@@ -3458,6 +3704,44 @@ async function getPresentationState() {
   return buildPresentationState(await getState());
 }
 
+// src/background/channel.js
+async function safeSendMessage(payload) {
+  try {
+    await chrome.runtime.sendMessage(payload);
+  } catch (err) {
+    if (!err || typeof err.message !== "string" || !/receiving end/i.test(err.message)) {
+      console.warn("Runtime message failed", err);
+    }
+  }
+}
+async function notifyState(stateInput = null) {
+  const presentation = stateInput ? buildPresentationState(stateInput) : await getPresentationState();
+  await safeSendMessage({
+    source: MESSAGE_SOURCE,
+    type: "playlist:stateUpdated",
+    state: presentation
+  });
+  return presentation;
+}
+async function notifySyncedState() {
+  const state = await notifyState();
+  if (!chrome.tabs?.query) return;
+  const tabs = await chrome.tabs.query({ url: "https://www.youtube.com/*" });
+  await Promise.allSettled(tabs.map((tab) => chrome.tabs.sendMessage(tab.id, {
+    source: MESSAGE_SOURCE,
+    type: "playlist:stateUpdated",
+    state
+  })));
+}
+function sendCollectionProgress(event) {
+  if (!event || typeof event !== "object") return;
+  void safeSendMessage({
+    source: MESSAGE_SOURCE,
+    type: "playlist:collectProgress",
+    event
+  });
+}
+
 // src/background/accountSync.js
 var REMOTE_REFRESH_THROTTLE_MS = 30 * 1e3;
 var flushPromise = null;
@@ -3470,7 +3754,7 @@ async function flushPendingAccountSync() {
   flushPromise = (async () => {
     const [playlist] = await Promise.all([
       flushPendingPlaylistSync(),
-      flushPendingSettingsSync()
+      flushPendingSettingsSync().catch((err) => console.warn("Settings sync failed", err))
     ]);
     let drive = null;
     if (playlist?.ready) {
@@ -3479,6 +3763,7 @@ async function flushPendingAccountSync() {
         expectedMutationVersion: playlist.mutationVersion
       });
     }
+    if (drive?.playlistImported) await notifySyncedState();
     return { playlist, drive };
   })();
   try {
@@ -3502,7 +3787,10 @@ async function refreshRemoteAccountSync(options = {}) {
     return remoteRefreshPromise;
   }
   lastRemoteRefreshAt = now;
-  remoteRefreshPromise = importDriveSync({ interactive: false });
+  remoteRefreshPromise = importDriveSync({ interactive: false, mergePending: true }).then(async (result) => {
+    if (result.playlistImported) await notifySyncedState();
+    return result;
+  });
   try {
     return await remoteRefreshPromise;
   } finally {
@@ -4049,34 +4337,6 @@ async function requestVideoIdsFromActiveTab(scope) {
   }
 }
 
-// src/background/channel.js
-async function safeSendMessage(payload) {
-  try {
-    await chrome.runtime.sendMessage(payload);
-  } catch (err) {
-    if (!err || typeof err.message !== "string" || !/receiving end/i.test(err.message)) {
-      console.warn("Runtime message failed", err);
-    }
-  }
-}
-async function notifyState(stateInput = null) {
-  const presentation = stateInput ? buildPresentationState(stateInput) : await getPresentationState();
-  await safeSendMessage({
-    source: MESSAGE_SOURCE,
-    type: "playlist:stateUpdated",
-    state: presentation
-  });
-  return presentation;
-}
-function sendCollectionProgress(event) {
-  if (!event || typeof event !== "object") return;
-  void safeSendMessage({
-    source: MESSAGE_SOURCE,
-    type: "playlist:collectProgress",
-    event
-  });
-}
-
 // src/youtube-api/channels.js
 var CHANNEL_CACHE_KEY = "channelCache";
 var SUBSCRIPTION_CACHE_KEY = "channelSubscriptionCache";
@@ -4361,10 +4621,10 @@ function normalizeDurationRange(range = {}) {
 }
 function createRulesResolver(filters) {
   const normalized = normalizeFilters(filters);
-  const cache = /* @__PURE__ */ new Map();
+  const cache2 = /* @__PURE__ */ new Map();
   return (channelId) => {
     const key = channelId || "unknown";
-    if (cache.has(key)) return cache.get(key);
+    if (cache2.has(key)) return cache2.get(key);
     const local = normalized.channels[key] || {};
     const rules = {
       noShorts: local.noShorts ?? normalized.global.noShorts,
@@ -4393,7 +4653,7 @@ function createRulesResolver(filters) {
         (pl) => pl || null
       )
     };
-    cache.set(key, rules);
+    cache2.set(key, rules);
     return rules;
   };
 }
@@ -5315,9 +5575,10 @@ var optionsHandlers = {
   },
   async "sync:pullRemote"() {
     const [drive, settings] = await Promise.all([
-      importDriveSync(),
+      importDriveSync({ mergePending: true }),
       importRemoteSettingsSync()
     ]);
+    if (drive.imported) await notifySyncedState();
     return {
       ok: true,
       driveImported: Boolean(drive.imported),
@@ -5332,7 +5593,7 @@ var optionsHandlers = {
       importDriveSync({ force: true }),
       importRemoteSettingsSync({ force: true })
     ]);
-    if (drive.imported) await notifyState();
+    if (drive.imported) await notifySyncedState();
     return {
       ok: true,
       driveImported: Boolean(drive.imported),
@@ -5343,14 +5604,16 @@ var optionsHandlers = {
       settingsReason: settings?.reason || null
     };
   },
-  async "sync:pushLocal"(message = {}) {
+  async "sync:pushLocal"() {
     const [settings, drive] = await Promise.all([
       pushLocalSettingsSyncNow(),
-      pushLocalDriveSyncNow({ force: message.force === true })
+      pushLocalDriveSyncNow()
     ]);
+    if (drive.playlistImported) await notifySyncedState();
     return {
       ok: true,
       drivePushed: Boolean(drive?.pushed),
+      playlistImported: Boolean(drive.playlistImported),
       driveReason: drive?.reason || null,
       playlistPushed: Boolean(drive?.pushed),
       playlistReason: drive?.reason || null,
@@ -5361,7 +5624,7 @@ var optionsHandlers = {
   async "sync:restoreCloudVersion"(message = {}) {
     const offset = typeof message.offset === "number" && Number.isFinite(message.offset) ? Math.max(1, Math.trunc(message.offset)) : 1;
     const drive = await restoreDrivePlaylistBackup({ offset, hash: message.hash });
-    if (drive.restored) await notifyState();
+    if (drive.restored) await notifySyncedState();
     return {
       ok: true,
       restored: Boolean(drive?.restored),
@@ -5948,16 +6211,7 @@ var playbackHandlers = {
 // src/background/handlers/queue.js
 var queueHandlers = {
   async "playlist:getState"(message, sender) {
-    if (message?.refreshRemote) {
-      refreshRemoteAccountSync({ force: true }).then((result) => {
-        if (result?.playlistImported) {
-          return notifyState();
-        }
-        return null;
-      }).catch((err) => {
-        console.warn("Background remote refresh failed", err);
-      });
-    }
+    refreshRemoteAccountSync({ force: Boolean(message?.refreshRemote) }).catch((err) => console.warn("Background remote refresh failed", err));
     requestAccountSyncFlush();
     return getPresentationState();
   },
@@ -6090,15 +6344,10 @@ var messageHandlers = {
 
 // src/background.js
 configurePlaylistSyncAccess();
-refreshRemoteAccountSync({ force: true }).then((result) => {
-  if (result?.playlistImported) notifyState();
-}).catch((err) => {
-  console.debug("Initial Drive sync check skipped", err);
-}).finally(() => {
-  flushPendingAccountSync().catch((err) => {
-    console.error("Initial account sync flush failed", err);
-  });
-});
+function refreshAccount() {
+  refreshRemoteAccountSync().catch((err) => console.debug("Drive refresh skipped", err)).finally(() => flushPendingAccountSync()).catch((err) => console.error("Account sync flush failed", err));
+}
+refreshAccount();
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") {
     return false;
@@ -6122,8 +6371,15 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   clearCurrentTab(tabId).then(() => notifyState());
 });
 if (chrome.alarms?.onAlarm) {
+  chrome.alarms.get(SYNC_REFRESH_ALARM_NAME).then((alarm) => {
+    if (!alarm) return chrome.alarms.create(SYNC_REFRESH_ALARM_NAME, { periodInMinutes: 1 });
+  }).catch((err) => console.error("Cannot schedule Drive refresh", err));
   chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm?.name !== SYNC_ALARM_NAME) {
+    if (alarm?.name === SYNC_REFRESH_ALARM_NAME) {
+      refreshAccount();
+      return;
+    }
+    if (![SYNC_ALARM_NAME, SETTINGS_SYNC_ALARM_NAME].includes(alarm?.name)) {
       return;
     }
     flushPendingAccountSync().catch((err) => {

@@ -35,6 +35,9 @@ export async function appendVideos(entries, listId, { skipSeen = false } = {}) {
     const existingIds = new Set(list.queue.map((item) => item.id));
     if (skipSeen && list.id === DEFAULT_LIST_ID) {
       for (const id of state.autoCollect.seenIds) existingIds.add(id);
+      for (const removal of state.queueRemovals) {
+        if (!removal.listId || removal.listId === list.id) existingIds.add(removal.id);
+      }
     }
     const incoming = [];
     for (const entry of entries) {

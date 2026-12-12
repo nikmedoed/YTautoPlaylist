@@ -70,17 +70,19 @@ function parseMultipartDrivePayload(body) {
 function installDriveFetchMock({ onUpload = null } = {}) {
   const originalFetch = globalThis.fetch;
   let payload = null;
+  let name = 'ytautoplaylist-sync.json';
   globalThis.fetch = async (url, init = {}) => {
     const href = String(url);
     if (href.includes('/upload/drive/v3/files')) {
       onUpload?.();
       payload = parseMultipartDrivePayload(init.body);
+      name = JSON.parse(init.body.split('\r\n')[3]).name;
       return jsonResponse({ id: 'drive-file', modifiedTime: '2026-06-18T00:00:01Z' });
     }
     if (href.includes('/drive/v3/files?')) {
       return jsonResponse({
         files: payload
-          ? [{ id: 'drive-file', name: 'ytautoplaylist-sync.json', modifiedTime: '2026-06-18T00:00:00Z' }]
+          ? [{ id: 'drive-file', name, modifiedTime: '2026-06-18T00:00:00Z' }]
           : [],
       });
     }
@@ -94,7 +96,11 @@ function installDriveFetchMock({ onUpload = null } = {}) {
       return payload;
     },
     setPayload(nextPayload) {
-      payload = nextPayload;
+      name = `ytautoplaylist-device-${nextPayload.deviceId}.json`;
+      payload = {
+        ...nextPayload,
+        clock: { ...payload.clock, [nextPayload.deviceId]: 1 },
+      };
     },
     restore: () => {
       globalThis.fetch = originalFetch;
@@ -262,14 +268,14 @@ function installDriveFetchMock({ onUpload = null } = {}) {
         listOrder: ['default'],
       },
       {
-        deviceId: 'other-device',
+        deviceId: 'drive_other-device',
         updatedAt: Date.now() + 1000,
       }
     );
     driveMock.setPayload({
       version: 1,
       updatedAt: remoteSnapshot.manifest.updatedAt,
-      deviceId: 'other-device',
+      deviceId: 'drive_other-device',
       playlist: {
         manifest: remoteSnapshot.manifest,
         state: remoteSnapshot.state,

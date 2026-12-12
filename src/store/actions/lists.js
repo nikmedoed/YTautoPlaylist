@@ -9,6 +9,7 @@ import {
 } from "../state/index.js";
 import { addVideos } from "./queue.js";
 import {
+  appendQueueRemoval,
   bumpListRevision,
   generateListId,
   markListEmpty,
@@ -66,7 +67,7 @@ function appendMissingVideos(state, source, target) {
   const appendedIds = [];
   for (const entry of source.queue) {
     if (!existingIds.has(entry.id)) {
-      target.queue.push(entry);
+      target.queue.push({ ...entry, addedAt: Date.now() });
       existingIds.add(entry.id);
       appendedIds.push(entry.id);
     }
@@ -235,6 +236,10 @@ export async function moveAllVideos(sourceListId, targetListId) {
       state.currentVideoId = null;
     }
     const sourceWasDefault = sourceListId === DEFAULT_LIST_ID;
+    const removedAt = Date.now();
+    for (const entry of source.queue) {
+      appendQueueRemoval(state, entry, source.id, { removedAt });
+    }
     source.queue = [];
     source.currentIndex = null;
     bumpListRevision(source);

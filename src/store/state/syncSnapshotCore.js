@@ -59,6 +59,7 @@ export function hasSyncableUserData(stateInput) {
       state.history?.length ||
       state.deletedHistory?.length ||
       state.queueRemovals?.length ||
+      Object.keys(state.deletedLists || {}).length ||
       Object.keys(state.videoProgress || {}).length ||
       state.autoCollect?.lastRunAt ||
       state.autoCollect?.seenIds?.length

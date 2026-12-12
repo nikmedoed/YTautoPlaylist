@@ -1,16 +1,16 @@
-// Google Drive appData sync adapter. Stores one portable snapshot file in the
-// signed-in Google account.
+// Google Drive appData sync. Each installation only updates its own replica.
 import { DRIVE_SYNC_LOCAL_META_STORAGE_KEY } from "./constants.js";
 import {
   buildLocalPlaylistSyncSnapshot,
   importPlaylistSyncSnapshot,
+  finishPlaylistUpload,
+  failPlaylistUpload,
 } from "./storage.js";
 import {
   buildSyncSnapshot,
-  getPlaylistSyncStatus,
+  getPlaylistMutationVersion,
+  readPlaylistBaseline,
   isPlaylistSyncMutationCurrent,
-  recordPlaylistSyncError,
-  recordPushedPlaylistSyncSnapshot,
 } from "./sync.js";
 import { normalizeSyncTimestamp } from "./syncSnapshot.js";
 import {
@@ -21,12 +21,8 @@ import {
 } from "./driveSyncPayload.js";
 import { readDrivePayload, writeDrivePayload } from "./driveClient.js";
 
-function playlistContentHash(state) {
-  const copy = JSON.parse(JSON.stringify(state || {}));
-  copy.currentListId = null;
-  copy.currentVideoId = null;
-  return JSON.stringify(copy.lists || {}) + JSON.stringify(copy.history || []) + JSON.stringify(copy.deletedHistory || []);
-}
+import { advanceClock, covers } from "./driveReplicas.js";
+import { playlistContentHash } from "./syncBaseline.js";
 
 function hasChromeStorage() {
   return typeof chrome !== "undefined" && chrome?.storage?.local;
@@ -90,30 +86,43 @@ async function pushLocalDriveSync({
   force = false,
   expectedMutationVersion = null,
 } = {}) {
+  if (expectedMutationVersion !== null && !isPlaylistSyncMutationCurrent(expectedMutationVersion)) {
+    return { pushed: false, skipped: true, reason: "newer-local-changes" };
+  }
   const meta = await readLocalMeta();
   const deviceId = await ensureDeviceId(meta);
+  let playlistImported = false;
   try {
-    const remote = await readDrivePayload({ interactive });
-    let playlist = await buildLocalPlaylistSyncSnapshot(deviceId);
-    const playlistStatus = await getPlaylistSyncStatus();
-    const remoteHash = remote.payload?.playlist?.hash || "";
-    const knownRemoteHash =
-      typeof playlistStatus.remoteHash === "string" ? playlistStatus.remoteHash : "";
-    if (!force && remoteHash && remoteHash !== knownRemoteHash && remoteHash !== playlist.hash) {
-      const imported = await importPlaylistSyncSnapshot(remote.payload.playlist, {
-        mergePending: true,
-      });
-      if (!imported.imported) {
-        if (playlistContentHash(playlist.state) === playlistContentHash(remote.payload.playlist.state)) {
-          return { pushed: false, skipped: true, reason: "runtime-only-local-change" };
-        }
-        return { pushed: false, skipped: true, reason: imported.reason || "local-newer" };
-      }
-      playlist = await buildLocalPlaylistSyncSnapshot(deviceId);
+    const remote = await readDrivePayload({ interactive, deviceId });
+    const baseline = await readPlaylistBaseline();
+    if (!covers(remote.payload?.clock, baseline?.clock)) {
+      throw new Error("incomplete-drive-state");
     }
+    if (!force && remote.payload) {
+      const imported = await importPlaylistSyncSnapshot(remote.payload.playlist, {
+        mergePending: true, backups: remote.payload.playlistBackups,
+      });
+      playlistImported = imported.imported;
+      if (!imported.imported && !["unchanged", "local-pending"].includes(imported.reason)) {
+        throw new Error(imported.reason);
+      }
+    }
+    const playlist = await buildLocalPlaylistSyncSnapshot(deviceId);
+    // This snapshot was built after the network read and includes edits made
+    // while waiting for Drive. Only a change after this point supersedes it.
+    const expectedVersion = playlist.mutationVersion;
+    if (!force && remote.payload &&
+        playlistContentHash(remote.payload.playlist.state) === playlistContentHash(playlist.state)) {
+      const superseded = await finishPlaylistUpload({
+        ...remote.payload.playlist, mutationVersion: expectedVersion, unchanged: true,
+      });
+      return { pushed: false, playlistImported, skipped: true, reason: "unchanged", superseded };
+    }
+    playlist.clock = advanceClock(remote.payload, deviceId);
     const payload = {
       version: DRIVE_SYNC_VERSION,
       updatedAt: playlist.manifest.updatedAt,
+      clock: playlist.clock,
       deviceId,
       playlist: encodePlaylistSnapshot(playlist),
       playlistBackups: encodePlaylistSnapshots(
@@ -122,23 +131,17 @@ async function pushLocalDriveSync({
     };
     const file = await writeDrivePayload(payload, {
       interactive,
-      existing: remote.file,
-      shouldContinue:
-        expectedMutationVersion === null
-          ? null
-          : () => isPlaylistSyncMutationCurrent(expectedMutationVersion),
+      existing: remote.ownFile,
+      shouldContinue: () => isPlaylistSyncMutationCurrent(expectedVersion),
     });
     const now = Date.now();
-    const superseded =
-      expectedMutationVersion !== null &&
-      !isPlaylistSyncMutationCurrent(expectedMutationVersion);
-    if (!superseded) {
-      await recordPushedPlaylistSyncSnapshot(playlist);
-    }
+    const superseded = await finishPlaylistUpload(playlist);
     await writeLocalMeta({
       ...meta,
       deviceId,
+      importedFiles: null,
       fileId: file.id,
+      remoteHash: payload.playlist.manifest.hash,
       remoteUpdatedAt: payload.updatedAt,
       remoteDeviceId: deviceId,
       remoteAvailable: true,
@@ -149,16 +152,17 @@ async function pushLocalDriveSync({
     });
     return {
       pushed: true,
+      playlistImported,
       updatedAt: payload.updatedAt,
       superseded,
     };
   } catch (err) {
     if (err?.code === "SYNC_SUPERSEDED") {
-      return { pushed: false, skipped: true, reason: "newer-local-changes" };
+      return { pushed: false, playlistImported, skipped: true, reason: "newer-local-changes" };
     }
-    await recordPlaylistSyncError(err);
+    await failPlaylistUpload(err);
     await writeLocalMeta({ ...meta, deviceId, lastError: err.message });
-    return { pushed: false, reason: err.message };
+    return { pushed: false, playlistImported, reason: err.message };
   }
 }
 
@@ -174,18 +178,32 @@ async function importDriveSyncInternal({
   const meta = await readLocalMeta();
   const deviceId = await ensureDeviceId(meta);
   try {
-    const { file, payload } = await readDrivePayload({ interactive });
-    if (!payload) return { imported: false, reason: "no-drive-remote" };
+    const expectedVersion = getPlaylistMutationVersion();
+    const { file, payload, signature, unchanged } = await readDrivePayload({
+      interactive, deviceId, knownFiles: !force && mergePending ? meta.importedFiles : null,
+    });
+    if (unchanged) {
+      await writeLocalMeta({ ...meta, deviceId, lastReadAt: Date.now(), lastError: null });
+      return { imported: false, reason: "unchanged" };
+    }
+    if (!payload) {
+      if ((await readPlaylistBaseline())?.hash) throw new Error("incomplete-drive-state");
+      await writeLocalMeta({ ...meta, deviceId, lastReadAt: Date.now(), lastError: null });
+      return { imported: false, reason: "no-drive-remote" };
+    }
     const playlist = payload.playlist
       ? await importPlaylistSyncSnapshot(payload.playlist, {
           force,
-          mergePending,
+          mergePending, backups: payload.playlistBackups, expectedVersion,
         })
       : { imported: false };
+    if (playlist.reason === "incomplete-drive-state") throw new Error(playlist.reason);
     await writeLocalMeta({
       ...meta,
       deviceId,
+      importedFiles: playlist.imported || playlist.reason === "unchanged" ? signature : null,
       fileId: file?.id || meta.fileId || null,
+      remoteHash: payload.playlist.manifest.hash,
       remoteUpdatedAt: payload.updatedAt,
       remoteDeviceId: payload.deviceId,
       remoteAvailable: true,
@@ -196,6 +214,7 @@ async function importDriveSyncInternal({
     return {
       imported: Boolean(playlist.imported),
       playlistImported: Boolean(playlist.imported),
+      pending: Boolean(playlist.pending),
       reason: playlist.reason || null,
       settingsImported: false,
       updatedAt: payload.updatedAt,
@@ -219,7 +238,8 @@ async function restoreDrivePlaylistBackupInternal({
   const meta = await readLocalMeta();
   const deviceId = await ensureDeviceId(meta);
   try {
-    const remote = await readDrivePayload({ interactive });
+    const expectedVersion = getPlaylistMutationVersion();
+    const remote = await readDrivePayload({ interactive, deviceId });
     const payload = remote.payload;
     const backups = Array.isArray(payload?.playlistBackups)
       ? payload.playlistBackups
@@ -236,7 +256,9 @@ async function restoreDrivePlaylistBackupInternal({
       updatedAt: Date.now(),
     });
     const remainingBackups = backups.filter((_, itemIndex) => itemIndex !== index);
+    restored.clock = advanceClock(payload, deviceId);
     const nextPayload = {
+      clock: restored.clock,
       version: DRIVE_SYNC_VERSION,
       updatedAt: restored.manifest.updatedAt,
       deviceId,
@@ -253,22 +275,20 @@ async function restoreDrivePlaylistBackupInternal({
     };
     const file = await writeDrivePayload(nextPayload, {
       interactive,
-      existing: remote.file,
+      existing: remote.ownFile,
+      shouldContinue: () => isPlaylistSyncMutationCurrent(expectedVersion),
     });
-    await importPlaylistSyncSnapshot(
-      {
-        state: restored.state,
-        hash: restored.hash,
-        updatedAt: restored.manifest.updatedAt,
-        manifest: restored.manifest,
-      },
-      { force: true }
+    const imported = await importPlaylistSyncSnapshot(
+      restored, { force: true, expectedVersion }
     );
+    if (!imported.imported) throw new Error(imported.reason);
     const now = Date.now();
     await writeLocalMeta({
       ...meta,
       deviceId,
+      importedFiles: null,
       fileId: file.id,
+      remoteHash: restored.hash,
       remoteUpdatedAt: nextPayload.updatedAt,
       remoteDeviceId: deviceId,
       remoteAvailable: true,
@@ -284,17 +304,22 @@ async function restoreDrivePlaylistBackupInternal({
       playlistBackupCount: nextPayload.playlistBackups.length,
     };
   } catch (err) {
-    await recordPlaylistSyncError(err);
+    await failPlaylistUpload(err);
     await writeLocalMeta({ ...meta, deviceId, lastError: err.message });
     return { restored: false, reason: err.message };
   }
 }
 
-export async function getDriveSyncStatus({ refreshRemote = false } = {}) {
+export function getDriveSyncStatus({ refreshRemote = false } = {}) {
+  return refreshRemote ? serializeDriveOperation(() => readDriveStatus(true)) : readDriveStatus(false);
+}
+
+async function readDriveStatus(refreshRemote) {
   const meta = await readLocalMeta();
   if (!refreshRemote) {
     return {
       remoteAvailable: Boolean(meta.remoteAvailable || meta.remoteUpdatedAt),
+      remoteHash: meta.remoteHash || null,
       remoteUpdatedAt: normalizeSyncTimestamp(meta.remoteUpdatedAt),
       remoteDeviceId: meta.remoteDeviceId || null,
       playlistBackupCount: Number(meta.playlistBackupCount) || 0,
@@ -310,6 +335,7 @@ export async function getDriveSyncStatus({ refreshRemote = false } = {}) {
       ...meta,
       fileId: file?.id || meta.fileId || null,
       remoteAvailable: Boolean(payload),
+      remoteHash: payload?.playlist?.hash || null,
       remoteUpdatedAt: normalizeSyncTimestamp(payload?.updatedAt),
       remoteDeviceId: payload?.deviceId || meta.remoteDeviceId || null,
       playlistBackupCount: payload?.playlistBackups?.length || 0,
@@ -318,6 +344,7 @@ export async function getDriveSyncStatus({ refreshRemote = false } = {}) {
     });
     return {
       remoteAvailable: Boolean(payload),
+      remoteHash: payload?.playlist?.hash || null,
       remoteUpdatedAt: normalizeSyncTimestamp(payload?.updatedAt),
       playlistRemoteUpdatedAt: normalizeSyncTimestamp(payload?.playlist?.updatedAt),
       settingsRemoteUpdatedAt: 0,

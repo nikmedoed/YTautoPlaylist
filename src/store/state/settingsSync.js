@@ -5,7 +5,7 @@ import {
   SETTINGS_SYNC_CHUNK_STORAGE_PREFIX,
   SETTINGS_SYNC_LOCAL_META_STORAGE_KEY,
   SETTINGS_SYNC_MANIFEST_STORAGE_KEY,
-  SYNC_ALARM_NAME,
+  SETTINGS_SYNC_ALARM_NAME,
   SYNC_DEBOUNCE_MS,
 } from "./constants.js";
 import {
@@ -86,7 +86,7 @@ async function ensureDeviceId(meta = null) {
 
 async function scheduleAlarm(dueAt) {
   if (typeof chrome !== "undefined" && chrome?.alarms?.create) {
-    chrome.alarms.create(SYNC_ALARM_NAME, { when: dueAt });
+    chrome.alarms.create(SETTINGS_SYNC_ALARM_NAME, { when: dueAt });
   }
 }
 
@@ -182,7 +182,7 @@ export async function flushPendingSettingsSync({ force = false } = {}) {
   }
   const remoteFromOther = remote && remote.manifest?.deviceId !== deviceId;
   const baseHash = typeof meta.baseRemoteHash === "string" ? meta.baseRemoteHash : null;
-  const conflict = !force && remoteFromOther && (!baseHash || remote.hash !== baseHash);
+  const conflict = remoteFromOther && (!baseHash || remote.hash !== baseHash);
   const filtersToWrite = conflict
     ? mergeFiltersConservatively(localFilters, remote.filters)
     : localFilters;
@@ -235,6 +235,11 @@ export async function flushPendingSettingsSync({ force = false } = {}) {
 
 export async function pushLocalSettingsSyncNow() {
   const filters = await readLocalSettingsFilters();
+  const meta = await readLocalMeta();
+  if (!meta.pending && meta.syncedHash === settingsFingerprint(filters)) {
+    const imported = await importRemoteSettingsSync();
+    if (imported.reason !== "no-remote") return { ...imported, pushed: false };
+  }
   await scheduleSettingsSync(filters, { immediate: true });
   const result = await flushPendingSettingsSync({ force: true });
   return { ...result, pushed: Boolean(result?.wrote) };
@@ -284,10 +289,7 @@ export async function resolveRemoteSettingsSyncFilters(localFiltersInput) {
   if (!remote) {
     return { filters: localFilters, imported: false };
   }
-  const localUpdatedAt = normalizeSyncTimestamp(meta.localUpdatedAt);
-  const shouldImport =
-    !meta.pending &&
-    (localUpdatedAt <= 0 || remote.updatedAt > localUpdatedAt);
+  const shouldImport = !meta.pending && remote.hash !== meta.syncedHash;
   if (!shouldImport) {
     await writeLocalMeta({ ...meta, remoteHash: remote.hash, remoteUpdatedAt: remote.updatedAt });
     return { filters: localFilters, imported: false };
@@ -313,19 +315,19 @@ export async function importRemoteSettingsSync({ force = false } = {}) {
   const remote = await readRemoteSettingsSyncSnapshot();
   if (!remote) return { imported: false, reason: "no-remote" };
   const meta = await readLocalMeta();
-  const localUpdatedAt = normalizeSyncTimestamp(meta.localUpdatedAt);
-  const shouldImport = force || !meta.pending || remote.updatedAt > localUpdatedAt;
+  if (!force && remote.hash === meta.syncedHash) return { imported: false, reason: "unchanged" };
+  const shouldImport = force || !meta.pending;
   if (!shouldImport) return { imported: false, reason: "local-pending" };
-  const filters = force
+  const filters = force || meta.syncedHash
     ? remote.filters
     : mergeFiltersConservatively(localFilters, remote.filters);
   await writeLocalSettingsFilters(filters);
   await writeLocalMeta({
     ...meta,
     localHash: settingsFingerprint(filters),
-    localUpdatedAt: force ? remote.updatedAt : Date.now(),
-    syncedHash: force ? remote.hash : settingsFingerprint(filters),
-    syncedUpdatedAt: force ? remote.updatedAt : Date.now(),
+    localUpdatedAt: remote.updatedAt,
+    syncedHash: remote.hash,
+    syncedUpdatedAt: remote.updatedAt,
     remoteHash: remote.hash,
     remoteUpdatedAt: remote.updatedAt,
     baseRemoteHash: null,

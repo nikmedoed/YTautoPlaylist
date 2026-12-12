@@ -4,6 +4,10 @@ const AUTO_REFRESH_MS = 2 * 60 * 1000;
 
 function friendlySyncError(error) {
   const text = String(error || "");
+  if (/invalid-drive|incomplete-drive/.test(text)) {
+    return "Не удалось проверить облачные списки. Локальные изменения сохранены.";
+  }
+  if (/newer-local-changes/.test(text)) return "Списки изменились. Отправка запланирована повторно.";
   if (/401|authError|invalid.*credentials|token unavailable|not signed in|OAuth|login required/i.test(text)) {
     return "Нет доступа к облаку. Нажмите загрузку или выгрузку для входа.";
   }
@@ -21,7 +25,7 @@ function maxTimestamp(...values) {
 function isBenignSyncError(error) {
   const text = String(error || "");
   return (
-    !text ||
+    !text || text === "unchanged" ||
     /not initialized/i.test(text) ||
     /no-drive-remote/i.test(text) ||
     /no-remote/i.test(text)
@@ -118,13 +122,13 @@ function describeSyncStatus(status) {
       backupCount,
     });
   }
-  if (playlist.pending || settings.pending || localUpdatedAt > remoteUpdatedAt + 1000) {
+  if (playlist.pending || settings.pending) {
     return createSummary("Есть изменения", "warning", localUpdatedAt, remoteUpdatedAt, {
       backupCount,
     });
   }
-  if (remoteUpdatedAt > localUpdatedAt + 1000) {
-    return createSummary("В облаке свежее", "warning", localUpdatedAt, remoteUpdatedAt, {
+  if (drive.remoteHash && playlist.remoteHash !== drive.remoteHash) {
+    return createSummary("В облаке есть изменения", "warning", localUpdatedAt, remoteUpdatedAt, {
       backupCount,
     });
   }
@@ -151,9 +155,10 @@ export function createPopupSyncController({
     restoreBtn.setAttribute("aria-label", restoreBtn.title);
   }
   if (pushBtn) {
-    pushBtn.title = "Заменить облачные списки локальными (с сохранением облачной версии)";
+    pushBtn.title = "Объединить изменения и отправить в облако";
+    pushBtn.setAttribute("aria-label", pushBtn.title);
   }
-  if (pullBtn) pullBtn.title = "Загрузить облачные списки при отсутствии локальных изменений";
+  if (pullBtn) pullBtn.title = "Получить изменения с других устройств и объединить с местными";
   const buttons = [pullBtn, pushBtn, restoreBtn, replaceBtn].filter(Boolean);
   let refreshTimer = null;
   let refreshInFlight = false;
@@ -247,29 +252,32 @@ export function createPopupSyncController({
   pullBtn?.addEventListener("click", () => {
     runAction(
       () => sendMessage("sync:pullRemote"),
-      (result) =>
-        result?.playlistImported || result?.settingsImported
-          ? "Данные загружены из облака"
-          : { text: result?.driveReason === "local-pending"
-              ? "Есть локальные изменения. Замена из облака доступна на странице списков."
-              : result?.driveReason && !isBenignSyncError(result.driveReason)
-                ? friendlySyncError(result.driveReason)
-                : "Списки уже актуальны", kind: "warning" },
+      result => {
+        if (!isBenignSyncError(result?.driveReason) && result.driveReason !== "local-pending") {
+          return { text: friendlySyncError(result.driveReason), kind: "error" };
+        }
+        if (result.driveReason === "no-drive-remote") return "Облачной версии списков пока нет";
+        if (result.driveReason === "local-pending") return "Локальные изменения ожидают отправки";
+        return result.playlistImported ? "Списки объединены" : "Списки уже актуальны";
+      },
       true
     );
   });
 
   pushBtn?.addEventListener("click", () => {
     runAction(
-      () => sendMessage("sync:pushLocal", { force: true }),
-      (result) =>
-        result?.drivePushed || result?.playlistPushed || result?.settingsPushed
-          ? "Данные отправлены в облако"
-          : { text: friendlySyncError(result?.driveReason), kind: "error" }
+      () => sendMessage("sync:pushLocal"),
+      result => result?.drivePushed
+        ? "Списки отправлены в облако"
+        : result?.driveReason === "unchanged"
+          ? "Списки уже актуальны"
+          : { text: friendlySyncError(result?.driveReason), kind: "error" },
+      true
     );
   });
 
   replaceBtn?.addEventListener("click", () => {
+    if (!window.confirm("Заменить локальные списки и настройки облачной версией? Несохранённые изменения будут заменены.")) return;
     runAction(
       () => sendMessage("sync:replaceLocalFromRemote"),
       (result) => result?.playlistImported

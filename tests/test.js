@@ -256,6 +256,7 @@ await import('./autoCollect.test.js');
 await import('./syncState.test.js');
 await import('./syncMerge.test.js');
 await import('./driveSync.test.js');
+await import('./deviceSync.test.js');
 await import('./syncStorage.test.js');
 await import('./settingsSync.test.js');
 // Isolate authentication globals and cached tokens from the other sync tests.

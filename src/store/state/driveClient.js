@@ -4,6 +4,10 @@ import { getToken, clearToken } from "../../auth.js";
 import { DRIVE_SYNC_FILE_NAME } from "./constants.js";
 import { parseDrivePayload } from "./driveSyncPayload.js";
 
+import { combineReplicas } from "./driveReplicas.js";
+
+const REPLICA_PREFIX = "ytautoplaylist-device-";
+const cache = new Map();
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
 
@@ -28,13 +32,14 @@ async function driveFetch(
   { interactive = false, shouldContinue = null } = {}
 ) {
   const token = await getToken({ interactive });
+  const signal = AbortSignal.timeout(25000);
   if (typeof shouldContinue === "function" && !shouldContinue()) {
     const error = new Error("Playlist sync superseded by newer local changes");
     error.code = "SYNC_SUPERSEDED";
     throw error;
   }
   const headers = { ...(init.headers || {}), Authorization: `Bearer ${token}` };
-  let response = await fetch(url, { ...init, headers });
+  let response = await fetch(url, { ...init, headers, signal });
   if (response.status === 401) {
     await clearToken();
     const refreshed = await getToken({ interactive });
@@ -45,6 +50,7 @@ async function driveFetch(
     }
     response = await fetch(url, {
       ...init,
+      signal,
       headers: { ...headers, Authorization: `Bearer ${refreshed}` },
     });
   }
@@ -58,36 +64,83 @@ async function driveFetch(
   return response;
 }
 
-export async function findDriveFile({ interactive = false } = {}) {
+async function listDriveFiles(interactive) {
   const params = new URLSearchParams({
     spaces: "appDataFolder",
-    fields: "files(id,name,modifiedTime)",
-    q: `name='${DRIVE_SYNC_FILE_NAME}' and trashed=false`,
+    fields: "nextPageToken,incompleteSearch,files(id,name,modifiedTime,version)",
+    q: `(name='${DRIVE_SYNC_FILE_NAME}' or name contains '${REPLICA_PREFIX}') and trashed=false`,
   });
-  const response = await driveFetch(`${DRIVE_API}/files?${params}`, {}, { interactive });
-  const data = await response.json();
-  return Array.isArray(data.files) && data.files.length ? data.files[0] : null;
+  const files = [];
+  do {
+    const response = await driveFetch(`${DRIVE_API}/files?${params}`, { cache: "no-store" }, { interactive });
+    const page = await response.json();
+    if (!Array.isArray(page.files) || page.incompleteSearch) throw new Error("incomplete-drive-state");
+    files.push(...page.files);
+    if (!page.nextPageToken) break;
+    params.set("pageToken", page.nextPageToken);
+  } while (params.has("pageToken"));
+  return files.sort((a, b) => (Date.parse(b.modifiedTime) - Date.parse(a.modifiedTime)) ||
+    String(a.id).localeCompare(String(b.id)));
 }
 
-export async function readDrivePayload({ interactive = false } = {}) {
-  const file = await findDriveFile({ interactive });
-  if (!file?.id) return { file: null, payload: null };
+export async function findDriveFile({ interactive = false } = {}) {
+  return (await listDriveFiles(interactive))[0] || null;
+}
+
+function replicaName(deviceId) {
+  return `${REPLICA_PREFIX}${deviceId}.json`;
+}
+
+async function readReplica(file, interactive) {
+  const cached = cache.get(file.id);
+  if (file.version && cached?.version === file.version) return cached.payload;
   const response = await driveFetch(
     `${DRIVE_API}/files/${encodeURIComponent(file.id)}?alt=media`,
-    {},
-    { interactive }
+    { cache: "no-store" }, { interactive }
   );
-  return { file, payload: parseDrivePayload(await response.json()) };
+  const raw = await response.json();
+  const payload = parseDrivePayload(raw);
+  if (!payload) throw new Error("invalid-drive-snapshot");
+  if (file.name === DRIVE_SYNC_FILE_NAME) {
+    payload.clock = { [`legacy_${file.id}`]: Number(file.version) || 1 };
+  } else {
+    if (file.name !== replicaName(payload.deviceId) || !raw.clock?.[payload.deviceId] ||
+        !Object.entries(raw.clock).every(([id, n]) =>
+          /^(drive|legacy)_[\w-]+$/.test(id) && Number.isSafeInteger(n) && n > 0)) {
+      throw new Error("invalid-drive-replica");
+    }
+    payload.clock = raw.clock;
+  }
+  if (file.version) cache.set(file.id, { version: file.version, payload });
+  return payload;
+}
+
+export async function readDrivePayload({ interactive = false, deviceId, knownFiles } = {}) {
+  const files = await listDriveFiles(interactive);
+  // Older releases could create several identically named files on first use.
+  // Read the most recently modified legacy copy, never patch it.
+  const legacy = files.find(file => file.name === DRIVE_SYNC_FILE_NAME);
+  const active = files.filter(file => file === legacy || file.name?.startsWith(REPLICA_PREFIX));
+  const signature = active.length && active.every(file => file.version)
+    ? JSON.stringify(active.map(file => [file.id, file.version])) : null;
+  if (signature && signature === knownFiles) return { unchanged: true };
+  const replicas = await Promise.all(active.map(file => readReplica(file, interactive)));
+  return {
+    signature,
+    file: active[0] || null,
+    ownFile: active.find(file => file.name === replicaName(deviceId)) || null,
+    payload: combineReplicas(replicas),
+  };
 }
 
 export async function writeDrivePayload(
   payload,
   { interactive = true, existing = null, shouldContinue = null } = {}
 ) {
-  const existingFile = existing || (await findDriveFile({ interactive }));
-  const metadata = existingFile?.id
-    ? { name: DRIVE_SYNC_FILE_NAME }
-    : { name: DRIVE_SYNC_FILE_NAME, parents: ["appDataFolder"] };
+  const existingFile = existing;
+  const name = replicaName(payload.deviceId);
+  if (existingFile && existingFile.name !== name) throw new Error("wrong-drive-replica");
+  const metadata = existingFile?.id ? { name } : { name, parents: ["appDataFolder"] };
   const boundary = `yta_drive_sync_${Date.now()}`;
   const body = [
     `--${boundary}`,

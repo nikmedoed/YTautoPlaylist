@@ -163,6 +163,14 @@ The collector can be launched from both the popup and the management page. It ru
 - Log entries are concise human-readable updates with the newest messages on top.
 - While the collector is active, status messages remain visible; when idle, the panel hides automatically.
 
+## Playlist sync
+
+Use the same Google account and update the extension on every device. Reload the extension and refresh open YouTube tabs after installing the update. Both sync arrows preserve pending playlist edits. **Заменить из облака** discards local changes after confirmation. **Версии** lets you restore one of up to nine previous snapshots.
+
+Each installation writes a separate file in Drive app data. The previous shared file remains readable for migration. The extension checks for changes on startup, when opening the queue and about once a minute while Chrome runs. Uploads are debounced, with retries after network failures. Playback tab ownership stays local.
+
+Each write records the device revisions it has seen. Concurrent changes are merged against a common snapshot when available. Removing an item from one list leaves other lists intact. A deletion wins over an unchanged copy or a concurrent collection. Restoring the item after receiving the deletion adds it back. For conflicting reorders the cloud order takes precedence, with a stable device order for simultaneous uploads. Without a common ancestor, the extension relies on recorded removals and history. It cannot reliably infer an old deletion if all traces have already disappeared.
+
 ## Development notes
 
 - The default list cannot be removed or renamed. All other lists are fully editable.
@@ -177,7 +185,7 @@ The collector can be launched from both the popup and the management page. It ru
   - [ ] Фильтр на основе описания (description-based filtering).
 - [ ] В случае какого-то сбоя работа должна "паузится" и сохраняться для продолжения. В логах должна быть информация что произошло и что будет далее. Если дошли до создания списка, то сохранять то что не добавили, чтобы закончить это в следующий заход. Если зависли на сборе информации, сохранить текущую инфу и продолжить. Это касается случаев, когда автоматически продолжить через несколько минут невозможно, т.е. пауза требует часов и суток, что ждать никто не будет (resumable state when long-running tasks fail mid-way).
 - [ ] Локализация, поддержка английского (English UI localisation).
-- [ ] Синхронизация списков между разными браузерами в рамках одного аккаунта.
+- [x] Синхронизация списков между разными браузерами в рамках одного аккаунта.
 - [ ] Настроить авторизацию, чтобы использовать расширение не только в dev браузере.
 
 ## Бонусные функции для работы с ютуб

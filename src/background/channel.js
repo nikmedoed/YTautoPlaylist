@@ -28,6 +28,17 @@ export async function notifyState(stateInput = null) {
   return presentation;
 }
 
+// runtime.sendMessage reaches extension pages. YouTube content scripts need
+// a tab message when a remote change arrives without a local UI action.
+export async function notifySyncedState() {
+  const state = await notifyState();
+  if (!chrome.tabs?.query) return;
+  const tabs = await chrome.tabs.query({ url: "https://www.youtube.com/*" });
+  await Promise.allSettled(tabs.map(tab => chrome.tabs.sendMessage(tab.id, {
+    source: MESSAGE_SOURCE, type: "playlist:stateUpdated", state,
+  })));
+}
+
 export function sendCollectionProgress(event) {
   if (!event || typeof event !== "object") return;
   void safeSendMessage({

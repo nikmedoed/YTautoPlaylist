@@ -7,6 +7,8 @@ import {
   pushLocalDriveSyncNow,
 } from "../store/index.js";
 
+import { notifySyncedState } from "./channel.js";
+
 const REMOTE_REFRESH_THROTTLE_MS = 30 * 1000;
 
 let flushPromise = null;
@@ -20,7 +22,7 @@ export async function flushPendingAccountSync() {
   flushPromise = (async () => {
     const [playlist] = await Promise.all([
       flushPendingPlaylistSync(),
-      flushPendingSettingsSync(),
+      flushPendingSettingsSync().catch(err => console.warn("Settings sync failed", err)),
     ]);
     let drive = null;
     if (playlist?.ready) {
@@ -29,6 +31,7 @@ export async function flushPendingAccountSync() {
         expectedMutationVersion: playlist.mutationVersion,
       });
     }
+    if (drive?.playlistImported) await notifySyncedState();
     return { playlist, drive };
   })();
   try {
@@ -54,7 +57,11 @@ export async function refreshRemoteAccountSync(options = {}) {
     return remoteRefreshPromise;
   }
   lastRemoteRefreshAt = now;
-  remoteRefreshPromise = importDriveSync({ interactive: false });
+  remoteRefreshPromise = importDriveSync({ interactive: false, mergePending: true })
+    .then(async result => {
+      if (result.playlistImported) await notifySyncedState();
+      return result;
+    });
   try {
     return await remoteRefreshPromise;
   } finally {

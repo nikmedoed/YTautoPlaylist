@@ -12,22 +12,19 @@ import {
   importRemoteSettingsSync,
   isSettingsSyncStorageChange,
   SYNC_ALARM_NAME,
+  SETTINGS_SYNC_ALARM_NAME,
+  SYNC_REFRESH_ALARM_NAME,
 } from "./store/index.js";
 
 configurePlaylistSyncAccess();
-refreshRemoteAccountSync({ force: true })
-  .then((result) => {
-    if (result?.playlistImported) notifyState();
-  })
-  .catch((err) => {
-    console.debug("Initial Drive sync check skipped", err);
-  })
-  .finally(() => {
-    flushPendingAccountSync().catch((err) => {
-      console.error("Initial account sync flush failed", err);
-    });
-  });
+function refreshAccount() {
+  refreshRemoteAccountSync()
+    .catch(err => console.debug("Drive refresh skipped", err))
+    .finally(() => flushPendingAccountSync())
+    .catch(err => console.error("Account sync flush failed", err));
+}
 
+refreshAccount();
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") {
     return false;
@@ -55,8 +52,15 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 if (chrome.alarms?.onAlarm) {
+  chrome.alarms.get(SYNC_REFRESH_ALARM_NAME).then(alarm => {
+    if (!alarm) return chrome.alarms.create(SYNC_REFRESH_ALARM_NAME, { periodInMinutes: 1 });
+  }).catch(err => console.error("Cannot schedule Drive refresh", err));
   chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm?.name !== SYNC_ALARM_NAME) {
+    if (alarm?.name === SYNC_REFRESH_ALARM_NAME) {
+      refreshAccount();
+      return;
+    }
+    if (![SYNC_ALARM_NAME, SETTINGS_SYNC_ALARM_NAME].includes(alarm?.name)) {
       return;
     }
     flushPendingAccountSync().catch((err) => {

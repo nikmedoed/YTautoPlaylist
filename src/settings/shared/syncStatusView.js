@@ -27,12 +27,12 @@ function maxTimestamp(...values) {
   return Math.max(...values.map((value) => Number(value) || 0), 0);
 }
 
-function describeSyncState(localUpdatedAt, remoteUpdatedAt, pending) {
+function describeSyncState(remoteUpdatedAt, pending, changed) {
   if (!remoteUpdatedAt) return "Облачной версии пока нет.";
-  if (pending || localUpdatedAt > remoteUpdatedAt + 1000) {
-    return "Есть локальные изменения, стоит отправить их в облако.";
+  if (pending) {
+    return "Локальные изменения ожидают отправки.";
   }
-  if (remoteUpdatedAt > localUpdatedAt + 1000) {
+  if (changed) {
     return "Облачная версия свежее локальных данных.";
   }
   return "Локальное состояние совпадает с облачной версией.";
@@ -120,7 +120,8 @@ export function renderSyncStatus(target, status, message = "") {
   const summary = doc.createElement("div");
   summary.className = "sync-status__summary";
   const summaryText = doc.createElement("span");
-  summaryText.textContent = describeSyncState(localUpdatedAt, remoteUpdatedAt, pending);
+  summaryText.textContent = errors.length ? "Синхронизация не завершена."
+    : describeSyncState(remoteUpdatedAt, pending, drive.remoteHash && drive.remoteHash !== playlist.remoteHash);
   const refresh = doc.createElement("button");
   refresh.id = "refreshSyncStatus";
   refresh.type = "button";

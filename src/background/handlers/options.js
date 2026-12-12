@@ -11,7 +11,7 @@ import {
   SETTINGS_SYNC_MANIFEST_STORAGE_KEY,
 } from "../../store/index.js";
 import { parseVideoId } from "../../utils.js";
-import { notifyState } from "../channel.js";
+import { notifySyncedState } from "../channel.js";
 
 export const optionsHandlers = {
   async "options:openQuickFilter"(message) {
@@ -76,9 +76,10 @@ export const optionsHandlers = {
 
   async "sync:pullRemote"() {
     const [drive, settings] = await Promise.all([
-      importDriveSync(),
+      importDriveSync({ mergePending: true }),
       importRemoteSettingsSync(),
     ]);
+    if (drive.imported) await notifySyncedState();
     return {
       ok: true,
       driveImported: Boolean(drive.imported),
@@ -94,7 +95,7 @@ export const optionsHandlers = {
       importDriveSync({ force: true }),
       importRemoteSettingsSync({ force: true }),
     ]);
-    if (drive.imported) await notifyState();
+    if (drive.imported) await notifySyncedState();
     return {
       ok: true,
       driveImported: Boolean(drive.imported),
@@ -106,14 +107,16 @@ export const optionsHandlers = {
     };
   },
 
-  async "sync:pushLocal"(message = {}) {
+  async "sync:pushLocal"() {
     const [settings, drive] = await Promise.all([
       pushLocalSettingsSyncNow(),
-      pushLocalDriveSyncNow({ force: message.force === true }),
+      pushLocalDriveSyncNow(),
     ]);
+    if (drive.playlistImported) await notifySyncedState();
     return {
       ok: true,
       drivePushed: Boolean(drive?.pushed),
+      playlistImported: Boolean(drive.playlistImported),
       driveReason: drive?.reason || null,
       playlistPushed: Boolean(drive?.pushed),
       playlistReason: drive?.reason || null,
@@ -128,7 +131,7 @@ export const optionsHandlers = {
         ? Math.max(1, Math.trunc(message.offset))
         : 1;
     const drive = await restoreDrivePlaylistBackup({ offset, hash: message.hash });
-    if (drive.restored) await notifyState();
+    if (drive.restored) await notifySyncedState();
     return {
       ok: true,
       restored: Boolean(drive?.restored),

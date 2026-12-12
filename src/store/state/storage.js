@@ -17,9 +17,11 @@ import {
   buildSyncSnapshot,
   getSyncStateFingerprint,
   getPlaylistSyncStatus,
-  hasSyncableUserData,
-  mergeRemoteSyncState,
-  mergeSyncStatesConservatively,
+  getPlaylistMutationVersion,
+  isPlaylistSyncMutationCurrent,
+  readPlaylistBaseline,
+  recordPlaylistSyncError,
+  recordPushedPlaylistSyncSnapshot,
   notePlaylistSyncMutation,
   recordImportedPlaylistSyncSnapshot,
   resolveRemotePlaylistSyncState,
@@ -28,16 +30,20 @@ import {
   writePendingPlaylistSync,
 } from "./sync.js";
 import { normalizeSyncTimestamp } from "./syncSnapshot.js";
-import { resolvePlaylistImportDecision } from "./syncImportDecision.js";
+import { resolvePlaylistImport } from "./syncImportDecision.js";
 import { deepClone } from "../../utils.js";
 
-function getPlaylistContentFingerprint(state) {
-  const snapshot = deepClone(state || {});
-  // Playback selection changes frequently on each device and must not turn
-  // an otherwise identical playlist into a sync conflict.
-  snapshot.currentListId = null;
-  snapshot.currentVideoId = null;
-  return getSyncStateFingerprint(snapshot);
+// Queue edits increment revision. Ignore tab ownership, playback position and
+// notification bookkeeping when deciding whether to schedule a Drive write.
+function portableRevision(state) {
+  return JSON.stringify([
+    state.listOrder, state.listOrder.map(id => {
+      const list = state.lists[id];
+      return [list?.revision, list?.name, list?.freeze];
+    }),
+    state.history, state.deletedHistory, state.deletedLists, state.queueRemovals,
+    state.autoCollect, state.videoProgress,
+  ]);
 }
 
 let memoryState = null;
@@ -195,7 +201,7 @@ function prepareStorageWrite(state) {
 
 async function persistState(
   state,
-  { scheduleSync = true, forceListWrite = false } = {}
+  { scheduleSync = true, forceListWrite = false, commitImport = null } = {}
 ) {
   if (!hasChromeStorage()) {
     memoryState = deepClone(state);
@@ -218,7 +224,7 @@ async function persistState(
     const next = state.lists[id];
     const contentChanged =
       forceListWrite ||
-      !scheduleSync ||
+      commitImport ||
       !previous ||
       Number(previous.revision) !== Number(next?.revision);
     if (contentChanged) {
@@ -230,8 +236,15 @@ async function persistState(
     .filter((id) => !nextListIds.includes(id))
     .map(getListStorageKey);
 
-  // Commit destination queues before discarding the source of a move.
-  await chrome.storage.local.set(payload);
+  // Commit queue data and its pending marker or baseline in one storage write.
+  if (commitImport) {
+    await commitImport(payload);
+  } else if (scheduleSync) {
+    await schedulePlaylistSync(state, { payload });
+    notePlaylistSyncMutation();
+  } else {
+    await chrome.storage.local.set(payload);
+  }
   memoryState = deepClone(state);
   memoryStorageArea = chrome.storage.local;
   if (toRemove.length) {
@@ -241,10 +254,6 @@ async function persistState(
     });
   }
 
-  if (scheduleSync) {
-    const activity = notePlaylistSyncMutation();
-    await schedulePlaylistSync(state, { changedAt: activity.changedAt });
-  }
   return state;
 }
 
@@ -264,12 +273,13 @@ export async function replaceState(newState) {
 export async function mutateState(mutator) {
   return enqueueStateWrite(async () => {
     const current = await getState();
+    const before = portableRevision(current);
     const updated = await Promise.resolve(mutator(current));
     if (!updated || typeof updated !== "object") {
       throw new TypeError("State mutator must return updated state");
     }
     const sanitized = sanitizeState(updated);
-    await persistState(sanitized);
+    await persistState(sanitized, { scheduleSync: before !== portableRevision(sanitized) });
     return sanitized;
   });
 }
@@ -318,69 +328,51 @@ export async function buildLocalPlaylistSyncSnapshot(deviceId, options = {}) {
       normalizeSyncTimestamp(options.updatedAt) ||
       normalizeSyncTimestamp(status.localUpdatedAt) ||
       Date.now();
-    return buildSyncSnapshot(localRaw, {
-      deviceId,
-      ...options,
-      updatedAt,
-    });
+    return {
+      ...buildSyncSnapshot(localRaw, { deviceId, ...options, updatedAt }),
+      mutationVersion: getPlaylistMutationVersion(),
+    };
   });
 }
 
-export async function importPlaylistSyncSnapshot(
-  snapshot,
-  { force = false, mergePending = false } = {}
+export function finishPlaylistUpload(snapshot) {
+  return enqueueStateWrite(async () => {
+    const superseded = !isPlaylistSyncMutationCurrent(snapshot.mutationVersion);
+    await recordPushedPlaylistSyncSnapshot(snapshot, superseded);
+    return superseded;
+  });
+}
+
+export function failPlaylistUpload(error) {
+  return enqueueStateWrite(() => recordPlaylistSyncError(error));
+}
+
+export function importPlaylistSyncSnapshot(
+  snapshot, { force = false, mergePending = false, backups = [], expectedVersion = null } = {}
 ) {
   return enqueueStateWrite(async () => {
     if (!snapshot?.state) return { imported: false, reason: "invalid-snapshot" };
-    const localRaw = await loadLocalRawState();
+    const local = sanitizeState(await loadLocalRawState());
     const status = await getPlaylistSyncStatus();
-    const remoteUpdatedAt = Number(snapshot.updatedAt) || 0;
-    const remoteHash =
-      typeof snapshot.hash === "string" && snapshot.hash
-        ? snapshot.hash
-        : getSyncStateFingerprint(snapshot.state);
-    const localHasUserData = hasSyncableUserData(localRaw);
-    // A stale pending marker can survive a browser/device being offline. If
-    // the actual local state still equals the last synchronized state, it is
-    // safe to accept a newer remote snapshot instead of reporting a conflict.
-    const localFingerprint = getSyncStateFingerprint(localRaw);
-    const localContentFingerprint = getPlaylistContentFingerprint(localRaw);
-    const remoteContentFingerprint = getPlaylistContentFingerprint(snapshot.state);
-    const effectiveStatus =
-      status.pending && status.syncedHash &&
-      (localFingerprint === status.syncedHash ||
-        localContentFingerprint === remoteContentFingerprint)
-        ? { ...status, pending: false }
-        : status;
-    const decision = resolvePlaylistImportDecision({
-      force,
-      localHasUserData,
-      mergePending,
-      remoteHash,
-      remoteUpdatedAt,
-      status: effectiveStatus,
+    const baseline = await readPlaylistBaseline();
+    const versionChanged = expectedVersion !== null && !isPlaylistSyncMutationCurrent(expectedVersion);
+    if (versionChanged && force) return { imported: false, reason: "newer-local-changes" };
+    const remote = { ...snapshot, hash: snapshot.hash || getSyncStateFingerprint(snapshot.state) };
+    const decision = resolvePlaylistImport({
+      local, snapshot: remote, status, baseline, backups, force, mergePending,
     });
-    const shouldImport = decision.shouldImport;
-    if (!shouldImport) {
-      return {
-        imported: false,
-        reason: effectiveStatus.pending ? "local-pending" : "local-newer",
-      };
-    }
-    if (force && typeof chrome !== "undefined" && chrome?.storage?.local) {
-      await chrome.storage.local.set({ playlistBeforeReplacement: {
-        savedAt: Date.now(), state: localRaw,
-      } });
-    }
-    const nextState = decision.shouldReplace
-      ? mergeRemoteSyncState(localRaw, snapshot.state, { replace: force })
-      : mergeSyncStatesConservatively(localRaw, snapshot.state);
-    await persistState(nextState, { scheduleSync: false });
-    await recordImportedPlaylistSyncSnapshot(snapshot, nextState, {
-      force,
-      pending: decision.shouldMerge,
+    if (!decision.state) return { imported: false, reason: decision.reason };
+    const next = decision.state;
+    await persistState(next, {
+      scheduleSync: false,
+      commitImport(payload) {
+        if (force) payload.playlistBeforeReplacement = { savedAt: Date.now(), state: local };
+        return recordImportedPlaylistSyncSnapshot(remote, next, {
+          force, pending: decision.pending, payload,
+        });
+      },
     });
-    return { imported: true, state: sanitizeState(nextState) };
+    return { imported: true, state: next, pending: decision.pending };
   });
 }
 
