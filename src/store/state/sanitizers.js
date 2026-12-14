@@ -5,6 +5,7 @@ import {
   DEFAULT_LIST_NAME,
   DELETED_LISTS_LIMIT,
   HISTORY_LIMIT,
+  WATCH_HISTORY_LIMIT,
   QUEUE_REMOVAL_LOG_LIMIT,
   VIDEO_ID_PATTERN,
   defaultState,
@@ -133,6 +134,9 @@ export function sanitizeQueueRemovalEntry(entry) {
     id,
     listId: listId || null,
     removedAt: Math.trunc(removedAt),
+    ...(["watched", "deleted", "moved"].includes(entry.kind) ? { kind: entry.kind } : {}),
+    ...(typeof entry.title === "string" && entry.title ? { title: entry.title } : {}),
+    ...(typeof entry.channelTitle === "string" && entry.channelTitle ? { channelTitle: entry.channelTitle } : {}),
   };
 }
 
@@ -253,7 +257,7 @@ export function sanitizeState(raw) {
             }
           })
           .filter(Boolean)
-          .slice(0, HISTORY_LIMIT)
+          .slice(0, WATCH_HISTORY_LIMIT)
       : [],
     deletedHistory: Array.isArray(raw.deletedHistory)
       ? raw.deletedHistory

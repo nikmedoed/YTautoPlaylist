@@ -17,6 +17,7 @@ const contentEntries = [
 ];
 
 const scriptEntries = [
+  { source: "src/popup/modules/history/removals.js", target: "history.js" },
   { source: "src/background.js", target: "background.js" },
   { source: "src/popup/popup.js", target: "popup.js" },
   { source: "src/popup/lists.js", target: "lists.js" },
@@ -89,6 +90,7 @@ async function copyReleaseStatic(outDir) {
     copyFile("src/popup/popup.html", outDir),
     copyFile("src/popup/lists.html", outDir),
     copyFile("src/popup/full.html", outDir),
+    copyFile("src/popup/history.html", outDir),
     copyFile("src/settings/settings.html", outDir),
     copyFile("src/settings/icons.svg", outDir),
     copyDirectory("src/popup/styles", outDir),

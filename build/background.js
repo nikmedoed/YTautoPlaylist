@@ -27,6 +27,7 @@ var DRIVE_PLAYLIST_BACKUP_LIMIT = 9;
 var SYNC_ALARM_NAME = "runtimePlaylistSyncFlush";
 var LIST_CONTENT_PREFIX = "runtimePlaylistList:";
 var HISTORY_LIMIT = 10;
+var WATCH_HISTORY_LIMIT = 200;
 var DEFAULT_LIST_ID = "default";
 var DEFAULT_LIST_NAME = "\u041E\u0441\u043D\u043E\u0432\u043D\u043E\u0439";
 var VIDEO_PROGRESS_LIMIT = 500;
@@ -534,7 +535,10 @@ function sanitizeQueueRemovalEntry(entry) {
   return {
     id,
     listId: listId || null,
-    removedAt: Math.trunc(removedAt)
+    removedAt: Math.trunc(removedAt),
+    ...["watched", "deleted", "moved"].includes(entry.kind) ? { kind: entry.kind } : {},
+    ...typeof entry.title === "string" && entry.title ? { title: entry.title } : {},
+    ...typeof entry.channelTitle === "string" && entry.channelTitle ? { channelTitle: entry.channelTitle } : {}
   };
 }
 function sanitizeDeletedLists(raw) {
@@ -617,7 +621,7 @@ function sanitizeState(raw) {
       } catch {
         return null;
       }
-    }).filter(Boolean).slice(0, HISTORY_LIMIT) : [],
+    }).filter(Boolean).slice(0, WATCH_HISTORY_LIMIT) : [],
     deletedHistory: Array.isArray(raw.deletedHistory) ? raw.deletedHistory.map((item) => {
       try {
         return sanitizeDeletedHistoryEntry(item);
@@ -1069,6 +1073,7 @@ function mergeSyncStatesConservatively(localInput, remoteInput, base = null) {
   const remote = buildSyncState(remoteInput);
   reconcileMembership(local, remote, base);
   const history = mergeDatedEntries(remote.history, local.history, "watchedAt", {
+    limit: WATCH_HISTORY_LIMIT,
     keyFn: listScopedDatedEntryKey
   });
   const deletedHistory = mergeDatedEntries(
@@ -2888,6 +2893,7 @@ function normalizeActionTimestamp(value) {
   return Number.isFinite(timestamp) && timestamp > 0 ? Math.trunc(timestamp) : Date.now();
 }
 function appendHistory(state, entry, listId, options = {}) {
+  state.history = state.history.filter((item) => item.id !== entry.id || item.listId !== listId);
   state.history.unshift(
     sanitizeHistoryEntry({
       ...entry,
@@ -2895,7 +2901,12 @@ function appendHistory(state, entry, listId, options = {}) {
       watchedAt: normalizeActionTimestamp(options.watchedAt)
     })
   );
-  state.history = state.history.slice(0, HISTORY_LIMIT);
+  state.history = state.history.slice(0, WATCH_HISTORY_LIMIT);
+  const older = state.history[HISTORY_LIMIT];
+  if (older) {
+    delete older.description;
+    delete older.tags;
+  }
 }
 function ensureDeletedHistory(state) {
   if (!Array.isArray(state.deletedHistory)) {
@@ -2919,6 +2930,9 @@ function appendQueueRemoval(state, entry, listId, options = {}) {
     const removals = ensureQueueRemovals(state);
     const sanitized = sanitizeQueueRemovalEntry({
       id: entry?.id,
+      kind: options.kind,
+      title: entry?.title,
+      channelTitle: entry?.channelTitle,
       listId,
       removedAt: normalizeActionTimestamp(options.removedAt)
     });
@@ -2948,7 +2962,8 @@ function appendDeletedHistory(state, entry, listId, options = {}) {
     state.deletedHistory.unshift(sanitized);
     state.deletedHistory = state.deletedHistory.slice(0, HISTORY_LIMIT);
     appendQueueRemoval(state, sanitized, listId, {
-      removedAt: sanitized.deletedAt
+      removedAt: sanitized.deletedAt,
+      kind: "deleted"
     });
   } catch {
   }
@@ -3029,6 +3044,14 @@ async function queueListEmptyNotification(listId = DEFAULT_LIST_ID) {
 async function playHistoryEntry(position = 0, options = {}) {
   const placement = options.placement || "front";
   return withState((state) => {
+    if (options.target) {
+      const target = options.target;
+      const found = queueHistory(state, target.listId).find((item) => item.kind === "watched" && item.id === target.id && item.watchedAt === target.watchedAt);
+      if (!found) return state;
+      const index = state.history.findIndex((item) => item.id === found.id && (item.listId || DEFAULT_LIST_ID) === found.listId);
+      if (index < 0) state.history.unshift(found);
+      position = Math.max(index, 0);
+    }
     if (!state.history.length) {
       return state;
     }
@@ -3092,6 +3115,84 @@ async function restoreDeletedEntry(position = 0) {
     if (list.currentIndex === null) {
       list.currentIndex = 0;
     }
+    return state;
+  });
+}
+function queueHistory(state, onlyList = null) {
+  const queued = new Map(Object.values(state.lists).filter((list) => !onlyList || list.id === onlyList).map((list) => [list.id, new Set(list.queue.map((item) => item.id))]));
+  const events = /* @__PURE__ */ new Map();
+  function add(item, kind, time) {
+    const listId = item.listId || DEFAULT_LIST_ID;
+    if (queued.get(listId)?.has(item.id) !== false) return;
+    const key = listId + "\0" + item.id;
+    const prior = events.get(key);
+    if (prior && prior.timestamp > time) return;
+    events.set(key, {
+      id: item.id,
+      listId,
+      kind,
+      timestamp: time,
+      name: state.lists[listId].name,
+      title: item.title || prior?.title || "",
+      channelTitle: item.channelTitle || prior?.channelTitle || "",
+      thumbnail: item.thumbnail || prior?.thumbnail || "https://i.ytimg.com/vi/" + item.id + "/mqdefault.jpg",
+      ...kind === "watched" ? { watchedAt: time } : { removedAt: time, deletedAt: time }
+    });
+  }
+  for (const item of state.queueRemovals) {
+    if (!item.listId) continue;
+    const progress = state.videoProgress[item.id];
+    const matched = progress?.percent === 100 && progress.updatedAt === item.removedAt;
+    add(item, item.kind || (matched ? "watched" : "legacy"), item.removedAt);
+  }
+  for (const item of state.history) add(item, "watched", item.watchedAt);
+  for (const item of state.deletedHistory) {
+    add(item, item.reason === "watched" ? "watched" : "deleted", item.deletedAt);
+  }
+  return [...events.values()].filter((item) => item.kind !== "moved").sort((a, b) => b.timestamp - a.timestamp);
+}
+function watchedEntries(state) {
+  return queueHistory(state).filter((item) => item.kind === "watched");
+}
+function removalCandidates(state) {
+  return queueHistory(state).map((item) => ({ ...item, removedAt: item.timestamp }));
+}
+async function restoreWithoutPlaying(selected, metadata = [], recent = false, watched = false) {
+  const key = (item) => JSON.stringify([item.listId || DEFAULT_LIST_ID, item.id, watched ? item.watchedAt : item.removedAt]);
+  const wanted = new Set(selected.map(key));
+  const details = new Map(metadata.map((item) => [item.id, item]));
+  return withState((state) => {
+    const candidates = recent || watched ? watchedEntries(state) : removalCandidates(state);
+    const changed = /* @__PURE__ */ new Set();
+    for (const item of candidates.filter((entry) => wanted.has(key(entry))).reverse()) {
+      const list = state.lists[item.listId || DEFAULT_LIST_ID];
+      if (!list) continue;
+      const matches = (entry) => entry.id === item.id && entry.listId === item.listId;
+      const history = state.history.find(matches);
+      const deleted = state.deletedHistory.find(matches);
+      if (!list.queue.some((entry) => entry.id === item.id)) {
+        const addedAt = Math.max(
+          Date.now(),
+          (item.timestamp || 0) + 1,
+          (history?.watchedAt || 0) + 1,
+          (deleted?.deletedAt || 0) + 1,
+          (state.videoProgress[item.id]?.updatedAt || 0) + 1
+        );
+        const entry = sanitizeEntry({
+          ...details.get(item.id) || history || deleted || { title: item.title, channelTitle: item.channelTitle, thumbnail: item.thumbnail },
+          id: item.id,
+          addedAt
+        });
+        list.queue.push(entry);
+        if (list.currentIndex === null) list.currentIndex = 0;
+        if (list.id === DEFAULT_LIST_ID) rememberAutoCollectSeenIds(state, [item.id]);
+        changed.add(list);
+        if (state.videoProgress[item.id]?.percent === 100) delete state.videoProgress[item.id];
+      }
+      state.history = state.history.filter((entry) => !matches(entry));
+      if (!watched && !recent) state.deletedHistory = state.deletedHistory.filter((entry) => !matches(entry));
+    }
+    changed.forEach((list) => bumpListRevision(list));
     return state;
   });
 }
@@ -3228,7 +3329,7 @@ async function recordWatchedVideo(videoId, listId, playbackTabId) {
     const nextEntry = list.queue[index + 1];
     let listChanged = false;
     if (shouldRemove) {
-      appendQueueRemoval(state2, entry, list.id, { removedAt: watchedAt });
+      appendQueueRemoval(state2, entry, list.id, { removedAt: watchedAt, kind: "watched" });
       list.queue.splice(index, 1);
       adjustIndexAfterRemoval(list, index);
       listChanged = true;
@@ -3253,6 +3354,27 @@ async function markVideoWatched(videoId, { listId = null } = {}) {
   if (!videoId) return getState();
   const { state } = await recordWatchedVideo(videoId, listId);
   return state;
+}
+async function removeMissingPlaybackVideo(videoId, tabId, listId) {
+  let finished = false;
+  const state = await withState((state2) => {
+    if (!Number.isInteger(tabId) || state2.currentTabId !== tabId || state2.currentVideoId !== videoId || state2.currentListId !== listId) return state2;
+    const list = state2.lists[listId];
+    if (!list || list.freeze) return state2;
+    const index = list.queue.findIndex((entry2) => entry2.id === videoId);
+    if (index < 0) return state2;
+    const [entry] = list.queue.splice(index, 1);
+    appendDeletedHistory(state2, entry, listId, { reason: "missing" });
+    if (listId === DEFAULT_LIST_ID) rememberAutoCollectSeenIds(state2, [videoId]);
+    adjustIndexAfterRemoval(list, index);
+    state2.currentVideoId = list.queue[index]?.id ?? null;
+    if (state2.currentVideoId) list.currentIndex = index;
+    if (!list.queue.length && listId !== DEFAULT_LIST_ID) markListEmpty(state2, list);
+    bumpListRevision(list);
+    finished = true;
+    return state2;
+  });
+  return { state, finished };
 }
 async function finishPlaybackVideo(videoId, tabId) {
   return recordWatchedVideo(videoId, null, tabId);
@@ -3342,7 +3464,7 @@ function moveVideoInState(state, videoId, targetListId, sourceListId) {
   if (list.id === targetListId) return false;
   const movedAt = Date.now();
   const [entry] = list.queue.splice(index, 1);
-  appendQueueRemoval(state, entry, list.id, { removedAt: movedAt });
+  appendQueueRemoval(state, entry, list.id, { removedAt: movedAt, kind: "moved" });
   adjustIndexAfterRemoval(list, index);
   bumpListRevision(list);
   if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {
@@ -3580,7 +3702,7 @@ async function moveAllVideos(sourceListId, targetListId) {
     const sourceWasDefault = sourceListId === DEFAULT_LIST_ID;
     const removedAt = Date.now();
     for (const entry of source.queue) {
-      appendQueueRemoval(state, entry, source.id, { removedAt });
+      appendQueueRemoval(state, entry, source.id, { removedAt, kind: "moved" });
     }
     source.queue = [];
     source.currentIndex = null;
@@ -3674,6 +3796,7 @@ function buildPresentationState(stateInput) {
     length: list.queue.length,
     revision: Number.isInteger(list.revision) ? list.revision : 0
   }));
+  const events = queueHistory(state, state.currentListId);
   const currentList = state.lists[state.currentListId];
   return {
     lists: listsMeta,
@@ -3689,8 +3812,9 @@ function buildPresentationState(stateInput) {
       queue: currentList.queue,
       currentIndex: currentList.currentIndex
     } : null,
-    history: state.history,
-    deletedHistory: state.deletedHistory,
+    history: events.filter((item) => item.kind === "watched").slice(0, HISTORY_LIMIT),
+    deletedHistory: events.filter((item) => item.kind === "deleted").slice(0, HISTORY_LIMIT),
+    legacyHistoryCount: events.filter((item) => item.kind === "legacy").length,
     autoCollect: {
       lastRunAt: autoMeta.lastRunAt || 0,
       lastAdded: autoMeta.lastAdded || 0,
@@ -5635,6 +5759,21 @@ var optionsHandlers = {
   }
 };
 
+// src/missingVideo.js
+function confirmsMissingVideo(text) {
+  const message = String(text || "").replace(/\s+/g, " ").trim().replace(/^(?:видео недоступно|video unavailable)[.!:]?\s*/iu, "");
+  return [
+    /^this video (?:has been |was |is )(?:removed|deleted)/iu,
+    /^this video (?:does not exist|doesn't exist|no longer exists)/iu,
+    /^(?:the uploader has removed this video|video not found)/iu,
+    /^(?:это |данное )?видео (?:(?:было )?удалено|(?:больше )?не существует|не найдено)/iu,
+    /^(?:автор|пользователь) удалил (?:это )?видео/iu
+  ].some((pattern) => {
+    const match = message.match(pattern);
+    return match && /^[\s.!?,:]|^$/.test(message.slice(match[0].length));
+  });
+}
+
 // src/background/playback.js
 function buildWatchUrl(videoId) {
   return `https://www.youtube.com/watch?v=${videoId}`;
@@ -5790,12 +5929,12 @@ function advanceToNext(options = {}) {
   pendingAdvances.set(key, advance);
   return advance;
 }
-async function advanceAfterVideoEnd({ tabId, videoId }) {
+async function advanceAfterVideoEnd({ tabId, videoId, missingFromList }) {
   const tab = await ensureTab(tabId);
   if (!tab || parseVideoId(youtubeTabUrl(tab)) !== videoId) {
     return { handled: false, reason: "STALE_VIDEO_END" };
   }
-  const { state, finished } = await finishPlaybackVideo(videoId, tabId);
+  const { state, finished } = missingFromList ? await removeMissingPlaybackVideo(videoId, tabId, missingFromList) : await finishPlaybackVideo(videoId, tabId);
   if (!finished) return { handled: false, reason: "STALE_VIDEO_END" };
   void notifyState();
   dispatchNotifications().catch((err) => console.warn("Failed to dispatch notifications", err));
@@ -5878,10 +6017,12 @@ async function advanceVideo(options) {
 async function playFromHistory(options = {}) {
   const initialState = await getState();
   const hasHistory = Array.isArray(initialState?.history) ? initialState.history.length > 0 : false;
-  if (hasHistory) {
-    await playHistoryEntry(options.position || 0, {
+  if (hasHistory || options.target) {
+    const restored = await playHistoryEntry(options.position || 0, {
+      target: options.target,
       placement: options.placement || "front"
     });
+    if (options.target && (restored.currentVideoId !== options.target.id || restored.currentListId !== options.target.listId)) return { handled: false, state: await getPresentationState() };
   } else {
     const fallbackId = await selectPreviousFromQueue(initialState);
     if (!fallbackId) {
@@ -5996,7 +6137,8 @@ var playbackHandlers = {
     return playFromHistory({
       position,
       tabId: message.tabId,
-      placement
+      placement,
+      target: message.target
     });
   },
   async "player:videoStarted"(message, sender) {
@@ -6112,39 +6254,15 @@ var playbackHandlers = {
       fromVideoEnd: true
     });
   },
-  async "player:videoUnavailable"(message, sender) {
-    const tabId = sender?.tab?.id;
+  async "player:confirmedMissing"(message, sender) {
     const videoId = parseVideoId(message.videoId);
-    if (!videoId) {
-      return { handled: false, reason: "NO_VIDEO" };
-    }
-    const state = await getState();
-    const located = findVideoInState(state, videoId);
-    if (!located) {
-      return {
-        handled: false,
-        reason: "NOT_IN_QUEUE",
-        state: await getPresentationState()
-      };
-    }
-    const reason = typeof message.reason === "string" && message.reason.trim() ? message.reason.trim() : null;
-    if (reason) {
-      console.warn("Video unavailable, skipping", videoId, reason);
-    } else {
-      console.warn("Video unavailable, skipping", videoId);
-    }
-    if (state.currentVideoId !== videoId) {
-      const presentation = await handleRemoveVideos(
-        [videoId],
-        located.list?.id || null
-      );
-      return { handled: true, skipped: true, state: presentation };
-    }
-    const response = await advanceToNext({
-      tabId,
-      videoId
-    });
-    return { ...response, skipped: true };
+    const tabId = sender?.tab?.id;
+    if (!videoId || !Number.isInteger(tabId) || !message.listId || !confirmsMissingVideo(message.reason)) return { handled: false };
+    return advanceToNext({ tabId, videoId, fromVideoEnd: true, missingFromList: message.listId });
+  },
+  // Older content scripts may still report errors after an extension update.
+  async "player:videoUnavailable"() {
+    return { handled: false, skipped: false, reason: "PLAYBACK_ERROR" };
   },
   async "player:requestNext"(message, sender) {
     const videoId = parseVideoId(message.videoId);
@@ -6291,7 +6409,62 @@ var queueHandlers = {
       { notify: true }
     );
   },
+  async "playlist:restoreRecent"(message) {
+    if (message.target) return mutateAndPresent(() => restoreWithoutPlaying([message.target], [], false, true));
+    return mutateAndPresent(() => restoreWithoutPlaying(
+      [{ id: message.id, listId: message.listId }],
+      [],
+      true
+    ));
+  },
+  async "playlist:queueHistory"() {
+    const state = await getState();
+    return {
+      entries: queueHistory(state),
+      currentListId: state.currentListId,
+      lists: state.listOrder.map((id) => ({ id, name: state.lists[id].name }))
+    };
+  },
+  async "playlist:watchedHistory"() {
+    return { entries: watchedEntries(await getState()) };
+  },
+  async "playlist:restoreWatched"(message) {
+    const selected = message.entries.filter((item) => Number.isFinite(item.watchedAt));
+    const result = await applyMutation(() => restoreWithoutPlaying(selected, [], false, true));
+    const present = selected.filter((item) => result.lists[item.listId]?.queue.some((entry) => entry.id === item.id)).length;
+    return { present };
+  },
+  async "playlist:removalLog"() {
+    return { entries: removalCandidates(await getState()).filter((item) => item.kind === "deleted") };
+  },
+  async "playlist:historyTitles"(message) {
+    const ids = message.ids.slice(0, 50).map(parseVideoId).filter(Boolean);
+    const items = await fetchVideoEntries(ids).catch(() => []);
+    const titles = items.map(({ id, title, channelTitle }) => ({ id, title, channelTitle }));
+    const missing = ids.filter((id) => !titles.some((item) => item.id === id && item.title));
+    await Promise.all(missing.map(async (id) => {
+      try {
+        const url = new URL("https://www.youtube.com/oembed");
+        url.searchParams.set("url", "https://www.youtube.com/watch?v=" + id);
+        url.searchParams.set("format", "json");
+        const response = await fetch(url, { credentials: "omit", signal: AbortSignal.timeout(4e3) });
+        if (!response.ok) return;
+        const info = await response.json();
+        if (info.title) titles.push({ id, title: info.title, channelTitle: info.author_name });
+      } catch {
+      }
+    }));
+    return { titles };
+  },
+  async "playlist:restoreRemovals"(message) {
+    const selected = message.entries;
+    const metadata = await fetchVideoEntries(selected.map((item) => item.id)).catch(() => []);
+    const result = await applyMutation(() => restoreWithoutPlaying(selected, metadata));
+    const present = selected.filter((item) => result.lists[item.listId]?.queue.some((entry) => entry.id === item.id)).length;
+    return { state: await getPresentationState(), present };
+  },
   async "playlist:restoreDeleted"(message) {
+    if (message.target) return mutateAndPresent(() => restoreWithoutPlaying([message.target]));
     const position = typeof message?.position === "number" && Number.isInteger(message.position) ? message.position : 0;
     return mutateAndPresent(() => restoreDeletedEntry(position), {
       dispatch: true,
@@ -6303,7 +6476,7 @@ var queueHandlers = {
     return getNextQueueEntry(state);
   },
   async "playlist:getHistoryLimit"() {
-    return { limit: HISTORY_LIMIT };
+    return { limit: QUEUE_REMOVAL_LOG_LIMIT };
   },
   async "playlist:reorder"(message) {
     if (!message?.videoId) {

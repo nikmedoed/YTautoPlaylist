@@ -1,0 +1,53 @@
+:root { color-scheme: dark; font-size: 14px; }
+main {
+  box-sizing: border-box; height: 100dvh; min-height: 390px;
+  max-width: 1040px; margin: auto; padding: 28px 24px 16px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+header, section, footer, label, .row { display: flex; align-items: center; gap: 12px; }
+section, footer { flex-wrap: wrap; }
+h1 { font-size: 24px; margin: 0; }
+p, #count, time, small, footer { color: #bdbdbd; margin: 0; }
+select, input[type=date], button {
+  font: inherit; color: inherit; background: #252525; border: 1px solid #454545;
+  border-radius: 8px; padding: 7px 12px; max-width: 45%;
+}
+label, button, input { cursor: pointer; }
+button[hidden] { display: none; }
+input[type=checkbox] { width: 16px; height: 16px; accent-color: #ff5959; }
+#viewport { flex: 1; overflow: auto; border-block: 1px solid #343434; overflow-anchor: none; }
+#rows { position: relative; }
+#empty { padding: 32px; text-align: center; }
+.row {
+  box-sizing: border-box; position: absolute; width: 100%; padding: 0 12px;
+  border-bottom: 1px solid #282828; user-select: none;
+}
+.row:hover { background: #202020; }
+.row:has(:checked) { background: #351c1c; }
+.row label { flex: 1; min-width: 0; height: 100%; }
+.info { flex: 1; min-width: 0; }
+strong, small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+strong { font-weight: 500; }
+small { margin-top: 3px; }
+time { font-variant-numeric: tabular-nums; font-size: 12px; }
+a { color: #bbb; text-decoration: none; font-size: 18px; }
+a:hover { color: white; }
+footer { min-height: 40px; }
+#status { flex: 1; }
+#restore { background: #f4f4f4; color: #151515; font-weight: 600; }
+.row img { width: min(22vw, 152px); aspect-ratio: 16 / 9; object-fit: cover; border-radius: 7px; background: #252525; }
+.row .info { display: grid; gap: 4px; }
+.row strong { font-size: 16px; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; }
+.row small { font-size: 14px; margin: 0; }
+.row time { color: #999; }
+.row a { font-size: 13px; }
+.row a:hover { color: white; }
+@media (max-width: 580px) {
+  main { padding-inline: 10px; }
+  .row { padding: 0; gap: 6px; }
+  .row strong { font-size: 14px; }
+}
+nav { display: flex; gap: 18px; flex-wrap: wrap; }
+nav button { background: transparent; border: 0; border-radius: 0; padding: 6px 0; color: #bbb; }
+nav button[aria-pressed=true] { color: white; box-shadow: inset 0 -2px #ff5252; }
+nav button:hover { color: white; }

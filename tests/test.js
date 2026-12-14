@@ -265,3 +265,5 @@ const { fileURLToPath } = await import('node:url');
 execFileSync(process.execPath, [fileURLToPath(new URL('./driveClient.test.js', import.meta.url))], {
   stdio: 'inherit',
 });
+
+await import('./playbackRecovery.test.js');

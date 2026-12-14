@@ -8,6 +8,7 @@ import {
   setCurrentVideo,
   suspendPlayback,
 } from "../../store/index.js";
+import { confirmsMissingVideo } from "../../missingVideo.js";
 import { parseVideoId } from "../../utils.js";
 import { notifyState } from "../channel.js";
 import {
@@ -20,7 +21,6 @@ import {
   applyMutation,
   findVideoInState,
   getTabPlaybackStatus,
-  handleRemoveVideos,
   pingActivePlaybackTab,
 } from "../services.js";
 
@@ -88,6 +88,7 @@ export const playbackHandlers = {
       position,
       tabId: message.tabId,
       placement,
+      target: message.target,
     });
   },
 
@@ -227,42 +228,17 @@ export const playbackHandlers = {
     });
   },
 
-  async "player:videoUnavailable"(message, sender) {
-    const tabId = sender?.tab?.id;
+  async "player:confirmedMissing"(message, sender) {
     const videoId = parseVideoId(message.videoId);
-    if (!videoId) {
-      return { handled: false, reason: "NO_VIDEO" };
-    }
-    const state = await getState();
-    const located = findVideoInState(state, videoId);
-    if (!located) {
-      return {
-        handled: false,
-        reason: "NOT_IN_QUEUE",
-        state: await getPresentationState(),
-      };
-    }
-    const reason =
-      typeof message.reason === "string" && message.reason.trim()
-        ? message.reason.trim()
-        : null;
-    if (reason) {
-      console.warn("Video unavailable, skipping", videoId, reason);
-    } else {
-      console.warn("Video unavailable, skipping", videoId);
-    }
-    if (state.currentVideoId !== videoId) {
-      const presentation = await handleRemoveVideos(
-        [videoId],
-        located.list?.id || null
-      );
-      return { handled: true, skipped: true, state: presentation };
-    }
-    const response = await advanceToNext({
-      tabId,
-      videoId,
-    });
-    return { ...response, skipped: true };
+    const tabId = sender?.tab?.id;
+    if (!videoId || !Number.isInteger(tabId) || !message.listId ||
+        !confirmsMissingVideo(message.reason)) return { handled: false };
+    return advanceToNext({ tabId, videoId, fromVideoEnd: true, missingFromList: message.listId });
+  },
+
+  // Older content scripts may still report errors after an extension update.
+  async "player:videoUnavailable"() {
+    return { handled: false, skipped: false, reason: "PLAYBACK_ERROR" };
   },
 
   async "player:requestNext"(message, sender) {

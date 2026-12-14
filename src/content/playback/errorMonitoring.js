@@ -1,11 +1,14 @@
-// YouTube playback error monitor. Detects unavailable videos and reports skip-worthy player errors to the background.
+// YouTube playback error monitor. Only explicit removal notices may advance the queue.
 import {
   determinePageContext,
   getCurrentVideoId,
+  inlinePlaylistState,
   sendMessage,
   state,
   ytaDiagMeasure,
 } from "../core/base.js";
+import { confirmsMissingVideo } from "../../missingVideo.js";
+import { parseVideoId } from "../../utils.js";
 import { showPlaybackNotification } from "./notification.js";
 
 const playerErrorObserverState = {
@@ -100,18 +103,55 @@ function isElementVisible(element) {
   return rect.width > 0 && rect.height > 0;
 }
 
-// Detects YouTube watch pages that cannot play the current video and tells the
-// background queue to skip only when that unavailable video is still active.
-export function detectUnavailableWatchState(context = {}) {
+// A recycled watch page can still show the previous video's error panel.
+const observedPanels = new WeakMap();
+let pendingPanel = null;
+
+function checkMissingPanel() {
+  const videoId = getCurrentVideoId();
+  const listId = inlinePlaylistState.currentListId;
+  const host = document.querySelector("ytd-watch-flexy[video-id]");
+  if (!videoId || !listId || state.watchNavigationPending || !navigator.onLine ||
+      parseVideoId(location.href) !== videoId || host?.getAttribute("video-id") !== videoId ||
+      inlinePlaylistState.currentVideoId !== videoId) return false;
+  const panel = [...host.querySelectorAll(
+    "ytd-player-error-message-renderer, yt-playability-error-supported-renderers, .ytp-error-content-wrap"
+  )].find(node => isElementVisible(node) && confirmsMissingVideo(node.innerText));
+  if (!panel) return false;
+  const reason = panel.innerText;
+  const previous = observedPanels.get(panel);
+  if (previous && previous.videoId !== videoId && previous.reason === reason) return false;
+  if (pendingPanel === panel || (previous?.sent && previous.videoId === videoId)) return true;
+  observedPanels.set(panel, { videoId, reason });
+  pendingPanel = panel;
+  window.setTimeout(async () => {
+    if (pendingPanel !== panel) return;
+    pendingPanel = null;
+    if (state.watchNavigationPending || !navigator.onLine || !host.isConnected ||
+        !host.contains(panel) || host.getAttribute("video-id") !== videoId ||
+        parseVideoId(location.href) !== videoId || getCurrentVideoId() !== videoId ||
+        inlinePlaylistState.currentListId !== listId || inlinePlaylistState.currentVideoId !== videoId ||
+        !isElementVisible(panel) || panel.innerText !== reason) return;
+    observedPanels.set(panel, { videoId, reason, sent: true });
+    const response = await sendMessage("player:confirmedMissing", { videoId, listId, reason });
+    if (response?.nextVideoId && !response.navigated && !state.watchNavigationPending &&
+        parseVideoId(location.href) === videoId) {
+      location.assign("/watch?v=" + encodeURIComponent(response.nextVideoId));
+    }
+  }, 1500);
+  return true;
+}
+
+export function detectUnavailableWatchState() {
   const run = () => {
     if (determinePageContext() !== "watch") {
       return false;
     }
+    if (checkMissingPanel()) return true;
     const playabilityIssue = extractPlayabilityIssue();
     if (playabilityIssue) {
       handleVideoUnavailable(
-        { reason: playabilityIssue.reason || playabilityIssue.status },
-        context
+        { reason: playabilityIssue.reason || playabilityIssue.status }
       );
       return true;
     }
@@ -120,7 +160,7 @@ export function detectUnavailableWatchState(context = {}) {
       const reason = host.getAttribute("player-unavailable") || "";
       const message = host.getAttribute("player-error-message") || reason;
       if (message && message.trim()) {
-        handleVideoUnavailable({ reason: message }, context);
+        handleVideoUnavailable({ reason: message });
         return true;
       }
     }
@@ -142,7 +182,7 @@ export function detectUnavailableWatchState(context = {}) {
       ).trim();
       handleVideoUnavailable({
         reason: [mainText, subtitleText].filter(Boolean).join(". ") || "OFFLINE_SLATE",
-      }, context);
+      });
       return true;
     }
     const promo = document.querySelector("ytd-background-promo-renderer");
@@ -153,13 +193,13 @@ export function detectUnavailableWatchState(context = {}) {
         (body && body.textContent && body.textContent.trim()) ||
         (title && title.textContent && title.textContent.trim()) ||
         "";
-      handleVideoUnavailable({ reason: text }, context);
+      handleVideoUnavailable({ reason: text });
       return true;
     }
     const errorRenderer = document.querySelector("ytd-player-error-message-renderer");
     if (errorRenderer && isElementVisible(errorRenderer)) {
       const text = errorRenderer.textContent ? errorRenderer.textContent.trim() : "";
-      handleVideoUnavailable({ reason: text }, context);
+      handleVideoUnavailable({ reason: text });
       return true;
     }
     const playabilityError = document.querySelector(
@@ -168,7 +208,7 @@ export function detectUnavailableWatchState(context = {}) {
     if (playabilityError && isElementVisible(playabilityError)) {
       const text = playabilityError.textContent ? playabilityError.textContent.trim() : "";
       if (text) {
-        handleVideoUnavailable({ reason: text }, context);
+        handleVideoUnavailable({ reason: text });
         return true;
       }
     }
@@ -177,7 +217,7 @@ export function detectUnavailableWatchState(context = {}) {
   return ytaDiagMeasure("player.detectUnavailableWatchState", run);
 }
 
-export function handleVideoUnavailable(details = {}, context = {}) {
+export function handleVideoUnavailable(details = {}) {
   const videoId = getCurrentVideoId();
   if (!videoId) {
     return;
@@ -188,25 +228,11 @@ export function handleVideoUnavailable(details = {}, context = {}) {
   state.lastUnavailableVideoId = videoId;
   const reason = extractPlayerErrorMessage(details) || "";
   const trimmedReason = reason.trim();
-  const body = trimmedReason
-    ? `Видео недоступно (${trimmedReason}). Перехожу к следующему`
-    : "Видео недоступно. Перехожу к следующему";
   showPlaybackNotification({
-    title: "Видео недоступно",
-    body,
+    title: "Очередь сохранена",
+    body: trimmedReason || "Не удалось загрузить видео. Повторите попытку или переключите вручную.",
     duration: 6000,
   });
-  sendMessage("player:videoUnavailable", { videoId, reason: trimmedReason }).then(
-    (resp) => {
-      const result = context.handlePlaybackAdvanceResponse?.(resp, {
-        origin: "auto",
-        sourceVideoId: videoId,
-      });
-      if (!result || result.handled === false) {
-        context.setControlsActive?.(false);
-      }
-    }
-  );
 }
 
 function teardownPlayerErrorObserver() {
@@ -221,20 +247,20 @@ function teardownPlayerErrorObserver() {
   playerErrorObserverState.host = null;
 }
 
-function handlePlayerErrorMutation(target, context) {
+function handlePlayerErrorMutation(target) {
   if (!target) {
     return;
   }
-  if (detectUnavailableWatchState(context)) {
+  if (detectUnavailableWatchState()) {
     return;
   }
   const message = target.getAttribute("player-error-message");
   if (message && message.trim()) {
-    handleVideoUnavailable({ reason: message }, context);
+    handleVideoUnavailable({ reason: message });
   }
 }
 
-function ensurePlayerErrorObserver(context) {
+function ensurePlayerErrorObserver() {
   if (
     playerErrorObserverState.host &&
     !document.contains(playerErrorObserverState.host)
@@ -251,7 +277,7 @@ function ensurePlayerErrorObserver(context) {
   }
   teardownPlayerErrorObserver();
   const observer = new MutationObserver(() => {
-    handlePlayerErrorMutation(host, context);
+    handlePlayerErrorMutation(host);
   });
   observer.observe(host, {
     attributes: true,
@@ -259,16 +285,16 @@ function ensurePlayerErrorObserver(context) {
   });
   playerErrorObserverState.observer = observer;
   playerErrorObserverState.host = host;
-  handlePlayerErrorMutation(host, context);
+  handlePlayerErrorMutation(host);
 }
 
-function ensurePlayerErrorEvents(context) {
+function ensurePlayerErrorEvents() {
   if (playerErrorEventsBound) {
     return;
   }
   const errorListener = (event) => {
     if (!event) return;
-    handleVideoUnavailable(event.detail || event, context);
+    handleVideoUnavailable(event.detail || event);
   };
   const pageDataListener = (event) => {
     const detail = event?.detail;
@@ -290,14 +316,14 @@ function ensurePlayerErrorEvents(context) {
       playerResponse.playabilityStatus?.reason ||
       playerResponse.playabilityStatus?.errorScreen?.playerErrorMessage?.simpleText ||
       status;
-    handleVideoUnavailable({ reason }, context);
+    handleVideoUnavailable({ reason });
   };
   window.addEventListener("yt-player-error", errorListener, true);
   window.addEventListener("yt-page-data-updated", pageDataListener, true);
   playerErrorEventsBound = true;
 }
 
-export function ensurePlayerErrorMonitoring(context = {}) {
-  ensurePlayerErrorEvents(context);
-  ensurePlayerErrorObserver(context);
+export function ensurePlayerErrorMonitoring() {
+  ensurePlayerErrorEvents();
+  ensurePlayerErrorObserver();
 }

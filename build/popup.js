@@ -1636,9 +1636,17 @@ function createHistoryController({
   const buttons = Array.isArray(modeButtons) ? modeButtons.filter(Boolean) : [];
   let currentMode = "latest";
   let lastState = null;
+  const titleRequests = /* @__PURE__ */ new Map();
   if (historyList2) {
     historyList2.setAttribute("role", "tabpanel");
   }
+  const openHistory = document.getElementById("openHistory");
+  openHistory?.addEventListener("click", () => {
+    const url = new URL(chrome.runtime.getURL("src/popup/history.html"));
+    if (currentMode === "deleted") url.searchParams.set("mode", "removed");
+    if (lastState?.currentListId) url.searchParams.set("listId", lastState.currentListId);
+    chrome.tabs.create({ url: url.href });
+  });
   function updateButtonsState() {
     let activeId = null;
     buttons.forEach((button) => {
@@ -1685,7 +1693,7 @@ function createHistoryController({
     let rendered = 0;
     if (!items.length) {
       if (historyEmpty2) {
-        historyEmpty2.textContent = modeConfig.emptyText;
+        historyEmpty2.textContent = state?.legacyHistoryCount ? `\u041D\u0435\u0442 \u0432\u0438\u0434\u0435\u043E \u0434\u043B\u044F \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u0430 \u0432 \u044D\u0442\u043E\u043C \u0440\u0430\u0437\u0434\u0435\u043B\u0435. \u0412\u0441\u044F \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u2192 \u0411\u0435\u0437 \u043A\u0430\u0442\u0435\u0433\u043E\u0440\u0438\u0438 \u2014 ${state.legacyHistoryCount}.` : currentMode === "deleted" ? "\u041D\u0435\u0442 \u0443\u0434\u0430\u043B\u0451\u043D\u043D\u044B\u0445 \u0432\u0438\u0434\u0435\u043E \u0434\u043B\u044F \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u0430" : "\u041D\u0435\u0442 \u043F\u0440\u043E\u0441\u043C\u043E\u0442\u0440\u0435\u043D\u043D\u044B\u0445 \u0432\u0438\u0434\u0435\u043E \u0434\u043B\u044F \u0432\u043E\u0437\u0432\u0440\u0430\u0442\u0430";
         historyEmpty2.hidden = false;
       }
       return;
@@ -1694,19 +1702,20 @@ function createHistoryController({
       historyEmpty2.textContent = modeConfig.emptyText;
       historyEmpty2.hidden = true;
     }
+    const missing = [];
     items.forEach((entry, index) => {
       if (typeof limit === "number" && rendered >= limit) {
         return;
       }
       const position = Number.isInteger(entry.__historyPosition) ? entry.__historyPosition : index;
-      const dataset = { id: entry.id, position };
+      const dataset = { id: entry.id, position, listId: entry.listId || "", timestamp: entry.timestamp };
       const detailParts = buildDetailParts(entry, {
         listIdKey: "listId",
         getListName: getListName2
       });
       const isDeletedMode = modeConfig.restore === "deleted";
       const restoreAction = isDeletedMode ? "restore-deleted" : "restore";
-      const restoreTitle = isDeletedMode ? "\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0432 \u0441\u043F\u0438\u0441\u043E\u043A" : "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0432 \u043E\u0447\u0435\u0440\u0435\u0434\u044C";
+      const restoreTitle = isDeletedMode ? "\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0432 \u0441\u043F\u0438\u0441\u043E\u043A" : currentMode === "latest" ? "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0438 \u0432\u043E\u0441\u043F\u0440\u043E\u0438\u0437\u0432\u0435\u0441\u0442\u0438" : "\u0412\u0435\u0440\u043D\u0443\u0442\u044C \u0431\u0435\u0437 \u0437\u0430\u043F\u0443\u0441\u043A\u0430";
       const element = createVideoItem(entry, {
         tag: "li",
         classes: ["video-item--static"],
@@ -1729,9 +1738,24 @@ function createHistoryController({
           }
         ]
       });
+      if (!entry.title) missing.push([entry.id, element]);
       historyList2.appendChild(element);
       rendered += 1;
     });
+    if (missing.length) {
+      const ids = missing.map(([id]) => id).filter((id) => !titleRequests.has(id));
+      if (ids.length) {
+        const batch = sendMessage2("playlist:historyTitles", { ids }).catch(() => null);
+        for (const id of ids) titleRequests.set(id, batch);
+      }
+      for (const [id, element] of missing) {
+        titleRequests.get(id).then((result) => {
+          const title = result?.titles?.find((item) => item.id === id)?.title;
+          const node = element.querySelector(".video-title");
+          if (title && node) node.textContent = title;
+        });
+      }
+    }
     if (rendered === 0 && historyEmpty2) {
       historyEmpty2.hidden = false;
     }
@@ -1758,11 +1782,17 @@ function createHistoryController({
     const li = event.target.closest(".video-item");
     if (!li) return;
     const position = Number(li.dataset.position || "0");
+    const target = {
+      id: li.dataset.id,
+      listId: li.dataset.listId,
+      watchedAt: Number(li.dataset.timestamp),
+      removedAt: Number(li.dataset.timestamp)
+    };
     if (restoreDeletedBtn) {
       setStatus2("\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u044E \u0432\u0438\u0434\u0435\u043E...", "info");
       hideMoveMenu();
-      sendMessage2("playlist:restoreDeleted", { position }).then((state) => {
-        if (state) onStateChange(state);
+      sendMessage2("playlist:restoreDeleted", { position, target }).then((state) => {
+        if (state) onStateChange(state.state || state);
       }).catch((err) => {
         console.error(err);
         setStatus2("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C \u0432\u0438\u0434\u0435\u043E", "error", 3e3);
@@ -1771,8 +1801,11 @@ function createHistoryController({
     }
     setStatus2("\u0412\u043E\u0437\u0432\u0440\u0430\u0449\u0430\u044E \u0432\u0438\u0434\u0435\u043E...", "info");
     hideMoveMenu();
-    sendMessage2("playlist:playPrevious", { position, placement: "beforeCurrent" }).then((state) => {
-      if (state) onStateChange(state);
+    sendMessage2(
+      currentMode === "latest" ? "playlist:playPrevious" : "playlist:restoreRecent",
+      { position, target, placement: "beforeCurrent", id: li.dataset.id, listId: li.dataset.listId }
+    ).then((state) => {
+      if (state) onStateChange(state.state || state);
     }).catch((err) => {
       console.error(err);
       setStatus2("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0432\u0435\u0440\u043D\u0443\u0442\u044C \u0432\u0438\u0434\u0435\u043E", "error", 3e3);

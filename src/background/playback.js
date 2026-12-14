@@ -2,6 +2,7 @@
 import {
   buildPresentationState,
   finishPlaybackVideo,
+  removeMissingPlaybackVideo,
   getPresentationState,
   getState,
   markVideoWatched,
@@ -191,12 +192,14 @@ export function advanceToNext(options = {}) {
   return advance;
 }
 
-async function advanceAfterVideoEnd({ tabId, videoId }) {
+async function advanceAfterVideoEnd({ tabId, videoId, missingFromList }) {
   const tab = await ensureTab(tabId);
   if (!tab || parseVideoId(youtubeTabUrl(tab)) !== videoId) {
     return { handled: false, reason: "STALE_VIDEO_END" };
   }
-  const { state, finished } = await finishPlaybackVideo(videoId, tabId);
+  const { state, finished } = missingFromList
+    ? await removeMissingPlaybackVideo(videoId, tabId, missingFromList)
+    : await finishPlaybackVideo(videoId, tabId);
   if (!finished) return { handled: false, reason: "STALE_VIDEO_END" };
   void notifyState();
   dispatchNotifications().catch((err) => console.warn("Failed to dispatch notifications", err));
@@ -292,10 +295,13 @@ export async function playFromHistory(options = {}) {
   const hasHistory = Array.isArray(initialState?.history)
     ? initialState.history.length > 0
     : false;
-  if (hasHistory) {
-    await playHistoryEntry(options.position || 0, {
+  if (hasHistory || options.target) {
+    const restored = await playHistoryEntry(options.position || 0, {
+      target: options.target,
       placement: options.placement || "front",
     });
+    if (options.target && (restored.currentVideoId !== options.target.id ||
+        restored.currentListId !== options.target.listId)) return { handled: false, state: await getPresentationState() };
   } else {
     const fallbackId = await selectPreviousFromQueue(initialState);
     if (!fallbackId) {

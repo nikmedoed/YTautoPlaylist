@@ -3264,6 +3264,21 @@
   var MEDIA_SESSION_OWNERSHIP = "yta:media-session-ownership";
   var MEDIA_SESSION_TRACK = "yta:media-session-track";
 
+  // src/missingVideo.js
+  function confirmsMissingVideo(text) {
+    const message = String(text || "").replace(/\s+/g, " ").trim().replace(/^(?:видео недоступно|video unavailable)[.!:]?\s*/iu, "");
+    return [
+      /^this video (?:has been |was |is )(?:removed|deleted)/iu,
+      /^this video (?:does not exist|doesn't exist|no longer exists)/iu,
+      /^(?:the uploader has removed this video|video not found)/iu,
+      /^(?:это |данное )?видео (?:(?:было )?удалено|(?:больше )?не существует|не найдено)/iu,
+      /^(?:автор|пользователь) удалил (?:это )?видео/iu
+    ].some((pattern) => {
+      const match = message.match(pattern);
+      return match && /^[\s.!?,:]|^$/.test(message.slice(match[0].length));
+    });
+  }
+
   // src/content/playback/errorMonitoring.js
   var playerErrorObserverState = {
     observer: null,
@@ -3344,16 +3359,45 @@
     const rect = element.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   }
-  function detectUnavailableWatchState(context = {}) {
+  var observedPanels = /* @__PURE__ */ new WeakMap();
+  var pendingPanel = null;
+  function checkMissingPanel() {
+    const videoId = getCurrentVideoId();
+    const listId = inlinePlaylistState.currentListId;
+    const host = document.querySelector("ytd-watch-flexy[video-id]");
+    if (!videoId || !listId || state.watchNavigationPending || !navigator.onLine || parseVideoId(location.href) !== videoId || host?.getAttribute("video-id") !== videoId || inlinePlaylistState.currentVideoId !== videoId) return false;
+    const panel = [...host.querySelectorAll(
+      "ytd-player-error-message-renderer, yt-playability-error-supported-renderers, .ytp-error-content-wrap"
+    )].find((node) => isElementVisible(node) && confirmsMissingVideo(node.innerText));
+    if (!panel) return false;
+    const reason = panel.innerText;
+    const previous = observedPanels.get(panel);
+    if (previous && previous.videoId !== videoId && previous.reason === reason) return false;
+    if (pendingPanel === panel || previous?.sent && previous.videoId === videoId) return true;
+    observedPanels.set(panel, { videoId, reason });
+    pendingPanel = panel;
+    window.setTimeout(async () => {
+      if (pendingPanel !== panel) return;
+      pendingPanel = null;
+      if (state.watchNavigationPending || !navigator.onLine || !host.isConnected || !host.contains(panel) || host.getAttribute("video-id") !== videoId || parseVideoId(location.href) !== videoId || getCurrentVideoId() !== videoId || inlinePlaylistState.currentListId !== listId || inlinePlaylistState.currentVideoId !== videoId || !isElementVisible(panel) || panel.innerText !== reason) return;
+      observedPanels.set(panel, { videoId, reason, sent: true });
+      const response = await sendMessage("player:confirmedMissing", { videoId, listId, reason });
+      if (response?.nextVideoId && !response.navigated && !state.watchNavigationPending && parseVideoId(location.href) === videoId) {
+        location.assign("/watch?v=" + encodeURIComponent(response.nextVideoId));
+      }
+    }, 1500);
+    return true;
+  }
+  function detectUnavailableWatchState() {
     const run = () => {
       if (determinePageContext() !== "watch") {
         return false;
       }
+      if (checkMissingPanel()) return true;
       const playabilityIssue = extractPlayabilityIssue();
       if (playabilityIssue) {
         handleVideoUnavailable(
-          { reason: playabilityIssue.reason || playabilityIssue.status },
-          context
+          { reason: playabilityIssue.reason || playabilityIssue.status }
         );
         return true;
       }
@@ -3362,7 +3406,7 @@
         const reason = host.getAttribute("player-unavailable") || "";
         const message = host.getAttribute("player-error-message") || reason;
         if (message && message.trim()) {
-          handleVideoUnavailable({ reason: message }, context);
+          handleVideoUnavailable({ reason: message });
           return true;
         }
       }
@@ -3378,7 +3422,7 @@
         const subtitleText = (subtitleTextElement?.textContent || subtitleTextElement?.getAttribute("aria-label") || "").trim();
         handleVideoUnavailable({
           reason: [mainText, subtitleText].filter(Boolean).join(". ") || "OFFLINE_SLATE"
-        }, context);
+        });
         return true;
       }
       const promo = document.querySelector("ytd-background-promo-renderer");
@@ -3386,13 +3430,13 @@
         const title = promo.querySelector(".promo-title");
         const body = promo.querySelector(".promo-body-text");
         const text = body && body.textContent && body.textContent.trim() || title && title.textContent && title.textContent.trim() || "";
-        handleVideoUnavailable({ reason: text }, context);
+        handleVideoUnavailable({ reason: text });
         return true;
       }
       const errorRenderer = document.querySelector("ytd-player-error-message-renderer");
       if (errorRenderer && isElementVisible(errorRenderer)) {
         const text = errorRenderer.textContent ? errorRenderer.textContent.trim() : "";
-        handleVideoUnavailable({ reason: text }, context);
+        handleVideoUnavailable({ reason: text });
         return true;
       }
       const playabilityError = document.querySelector(
@@ -3401,7 +3445,7 @@
       if (playabilityError && isElementVisible(playabilityError)) {
         const text = playabilityError.textContent ? playabilityError.textContent.trim() : "";
         if (text) {
-          handleVideoUnavailable({ reason: text }, context);
+          handleVideoUnavailable({ reason: text });
           return true;
         }
       }
@@ -3409,7 +3453,7 @@
     };
     return ytaDiagMeasure("player.detectUnavailableWatchState", run);
   }
-  function handleVideoUnavailable(details = {}, context = {}) {
+  function handleVideoUnavailable(details = {}) {
     const videoId = getCurrentVideoId();
     if (!videoId) {
       return;
@@ -3420,23 +3464,11 @@
     state.lastUnavailableVideoId = videoId;
     const reason = extractPlayerErrorMessage(details) || "";
     const trimmedReason = reason.trim();
-    const body = trimmedReason ? `\u0412\u0438\u0434\u0435\u043E \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E (${trimmedReason}). \u041F\u0435\u0440\u0435\u0445\u043E\u0436\u0443 \u043A \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C\u0443` : "\u0412\u0438\u0434\u0435\u043E \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E. \u041F\u0435\u0440\u0435\u0445\u043E\u0436\u0443 \u043A \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u043C\u0443";
     showPlaybackNotification({
-      title: "\u0412\u0438\u0434\u0435\u043E \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E",
-      body,
+      title: "\u041E\u0447\u0435\u0440\u0435\u0434\u044C \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0430",
+      body: trimmedReason || "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0437\u0430\u0433\u0440\u0443\u0437\u0438\u0442\u044C \u0432\u0438\u0434\u0435\u043E. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u0442\u0435 \u043F\u043E\u043F\u044B\u0442\u043A\u0443 \u0438\u043B\u0438 \u043F\u0435\u0440\u0435\u043A\u043B\u044E\u0447\u0438\u0442\u0435 \u0432\u0440\u0443\u0447\u043D\u0443\u044E.",
       duration: 6e3
     });
-    sendMessage("player:videoUnavailable", { videoId, reason: trimmedReason }).then(
-      (resp) => {
-        const result = context.handlePlaybackAdvanceResponse?.(resp, {
-          origin: "auto",
-          sourceVideoId: videoId
-        });
-        if (!result || result.handled === false) {
-          context.setControlsActive?.(false);
-        }
-      }
-    );
   }
   function teardownPlayerErrorObserver() {
     if (playerErrorObserverState.observer) {
@@ -3448,19 +3480,19 @@
     playerErrorObserverState.observer = null;
     playerErrorObserverState.host = null;
   }
-  function handlePlayerErrorMutation(target, context) {
+  function handlePlayerErrorMutation(target) {
     if (!target) {
       return;
     }
-    if (detectUnavailableWatchState(context)) {
+    if (detectUnavailableWatchState()) {
       return;
     }
     const message = target.getAttribute("player-error-message");
     if (message && message.trim()) {
-      handleVideoUnavailable({ reason: message }, context);
+      handleVideoUnavailable({ reason: message });
     }
   }
-  function ensurePlayerErrorObserver(context) {
+  function ensurePlayerErrorObserver() {
     if (playerErrorObserverState.host && !document.contains(playerErrorObserverState.host)) {
       teardownPlayerErrorObserver();
     }
@@ -3474,7 +3506,7 @@
     }
     teardownPlayerErrorObserver();
     const observer2 = new MutationObserver(() => {
-      handlePlayerErrorMutation(host, context);
+      handlePlayerErrorMutation(host);
     });
     observer2.observe(host, {
       attributes: true,
@@ -3482,15 +3514,15 @@
     });
     playerErrorObserverState.observer = observer2;
     playerErrorObserverState.host = host;
-    handlePlayerErrorMutation(host, context);
+    handlePlayerErrorMutation(host);
   }
-  function ensurePlayerErrorEvents(context) {
+  function ensurePlayerErrorEvents() {
     if (playerErrorEventsBound) {
       return;
     }
     const errorListener = (event) => {
       if (!event) return;
-      handleVideoUnavailable(event.detail || event, context);
+      handleVideoUnavailable(event.detail || event);
     };
     const pageDataListener = (event) => {
       const detail = event?.detail;
@@ -3506,19 +3538,18 @@
         return;
       }
       const reason = playerResponse.playabilityStatus?.reason || playerResponse.playabilityStatus?.errorScreen?.playerErrorMessage?.simpleText || status;
-      handleVideoUnavailable({ reason }, context);
+      handleVideoUnavailable({ reason });
     };
     window.addEventListener("yt-player-error", errorListener, true);
     window.addEventListener("yt-page-data-updated", pageDataListener, true);
     playerErrorEventsBound = true;
   }
-  function ensurePlayerErrorMonitoring(context = {}) {
-    ensurePlayerErrorEvents(context);
-    ensurePlayerErrorObserver(context);
+  function ensurePlayerErrorMonitoring() {
+    ensurePlayerErrorEvents();
+    ensurePlayerErrorObserver();
   }
 
   // src/content/playback/queueEnd.js
-  var VIDEO_END_MANUAL_ACTION_GUARD_MS = 2e3;
   var QUEUE_END_ANNOUNCE_WINDOW_MS = 45e3;
   var queueEndAnnouncement = {
     pending: false,
@@ -3542,12 +3573,6 @@
     document.addEventListener("pointerdown", recordUserAction, true);
     document.addEventListener("keydown", recordUserAction, true);
     userActionTracker.bound = true;
-  }
-  function hasRecentUserAction(windowMs = VIDEO_END_MANUAL_ACTION_GUARD_MS) {
-    if (!userActionTracker.lastAt) {
-      return false;
-    }
-    return Date.now() - userActionTracker.lastAt <= windowMs;
   }
   function isAutoplayEnabled() {
     const toggle = document.querySelector(".ytp-autonav-toggle-button");
@@ -3848,16 +3873,9 @@
   var PLAYBACK_WATCHDOG_INTERVAL_MS = 3e3;
   var PLAYBACK_START_TIMEOUT_MS = 15e3;
   var PLAYBACK_NO_SOURCE_TIMEOUT_MS = 7e3;
-  var VIDEO_END_FALLBACK_STABILITY_MS = 450;
-  var END_NEAR_PROGRESS = 99;
-  var END_NEAR_REMAINING_SECONDS = 1.25;
   var videoEndState = {
     videoId: null,
     handled: false
-  };
-  var videoEndFallbackState = {
-    videoId: null,
-    matchedAt: 0
   };
   var playbackWatchdog = {
     timerId: null,
@@ -3972,14 +3990,10 @@
   function resetVideoEndState(videoId = null) {
     videoEndState.videoId = videoId;
     videoEndState.handled = false;
-    videoEndFallbackState.videoId = videoId;
-    videoEndFallbackState.matchedAt = 0;
   }
   function markVideoEndHandled(videoId) {
     videoEndState.videoId = videoId;
     videoEndState.handled = true;
-    videoEndFallbackState.videoId = videoId;
-    videoEndFallbackState.matchedAt = 0;
   }
   function beginVideoEndHandling(videoId) {
     if (!videoId) {
@@ -3993,65 +4007,6 @@
     }
     markVideoEndHandled(videoId);
     return true;
-  }
-  function maybeTriggerVideoEndFallback(percent = null, context = {}, options = {}) {
-    const source = options && typeof options.source === "string" ? options.source : "unknown";
-    const video = state.videoElement;
-    const videoId = getCurrentVideoId();
-    if (!video || !videoId) {
-      resetVideoEndState(null);
-      return;
-    }
-    if (videoEndState.videoId !== videoId) {
-      resetVideoEndState(videoId);
-    }
-    if (videoEndState.handled) {
-      return;
-    }
-    if (!hasPlaybackStarted()) {
-      videoEndFallbackState.matchedAt = 0;
-      return;
-    }
-    if (video.seeking) {
-      videoEndFallbackState.matchedAt = 0;
-      return;
-    }
-    if (source === "pause") {
-      videoEndFallbackState.matchedAt = 0;
-      return;
-    }
-    if (video.ended) {
-      context.handleVideoEnded?.();
-      return;
-    }
-    const duration = Number(video.duration);
-    const current = Number(video.currentTime);
-    const remaining = Number.isFinite(duration) && Number.isFinite(current) ? duration - current : null;
-    const normalizedPercent = percent !== null && percent !== void 0 ? clampProgressPercent(percent) : null;
-    const reachedProgress = normalizedPercent !== null && normalizedPercent >= END_NEAR_PROGRESS;
-    const reachedRemaining = Number.isFinite(remaining) && remaining <= END_NEAR_REMAINING_SECONDS;
-    const likelyVideoEnd = source !== "seeked" && reachedProgress && reachedRemaining;
-    if (!likelyVideoEnd) {
-      videoEndFallbackState.matchedAt = 0;
-      return;
-    }
-    if (context.hasRecentUserAction?.()) {
-      videoEndFallbackState.matchedAt = 0;
-      return;
-    }
-    const now = Date.now();
-    if (videoEndFallbackState.videoId !== videoId) {
-      videoEndFallbackState.videoId = videoId;
-      videoEndFallbackState.matchedAt = 0;
-    }
-    if (!videoEndFallbackState.matchedAt) {
-      videoEndFallbackState.matchedAt = now;
-      return;
-    }
-    if (now - videoEndFallbackState.matchedAt < VIDEO_END_FALLBACK_STABILITY_MS) {
-      return;
-    }
-    context.handleVideoEnded?.();
   }
   function resetProgressTracker(videoId) {
     progressTracker.videoId = videoId || null;
@@ -4117,17 +4072,12 @@
     const ratio = duration > 0 ? current / duration * 100 : 0;
     maybeSendVideoProgress(ratio);
     const source = options && typeof options.source === "string" ? options.source : "progress";
-    maybeTriggerVideoEndFallback(ratio, context, { source });
-  }
-  function resetVideoEndFallbackMatch() {
-    videoEndFallbackState.matchedAt = 0;
+    if (video.ended && source !== "seeked" && source !== "pause") {
+      context.handleVideoEnded?.();
+    }
   }
 
   // src/content/playback/controls.js
-  var playerErrorContext = {
-    handlePlaybackAdvanceResponse,
-    setControlsActive
-  };
   var playbackActionContext = {
     handlePlaybackAdvanceResponse,
     updateInlinePlaylistState
@@ -4140,15 +4090,14 @@
     requestStartPlayback: requestStartPlayback2
   };
   function handleVideoUnavailable2(details = {}) {
-    return handleVideoUnavailable(details, playerErrorContext);
+    return handleVideoUnavailable(details);
   }
   var playbackProgressContext = {
-    handleVideoEnded,
-    hasRecentUserAction
+    handleVideoEnded
   };
   var playbackWatchdogContext = {
     ...playbackProgressContext,
-    detectUnavailableWatchState: () => detectUnavailableWatchState(playerErrorContext),
+    detectUnavailableWatchState: () => detectUnavailableWatchState(),
     handleVideoUnavailable: handleVideoUnavailable2
   };
   function ensurePlaybackWatchdog2() {
@@ -4227,8 +4176,8 @@
       resetProgressTracker(videoId);
     }
     state.currentVideoId = videoId;
-    state.lastUnavailableVideoId = null;
-    if (state.videoElement && !state.videoElement.paused) {
+    if (state.videoElement && !state.videoElement.paused && !state.videoElement.ended && !state.videoElement.error) {
+      state.lastUnavailableVideoId = null;
       markPlaybackStarted();
     }
     ensurePlaybackWatchdog2();
@@ -4273,15 +4222,12 @@
     }
     handleVideoUnavailable2(event || {});
   }
-  function handleVideoPaused() {
-    resetVideoEndFallbackMatch();
-  }
   function handleVideoEnded() {
     const videoId = getCurrentVideoId();
     const video = state.videoElement;
     const isSamePlayback = () => video === state.videoElement && !state.watchNavigationPending && parseVideoId(window.location.href) === videoId;
     if (!videoId || !isSamePlayback()) return;
-    if (!hasPlaybackStarted()) return;
+    if (!hasPlaybackStarted() || !video?.ended || video.error || video.seeking || navigator.onLine === false || state.lastUnavailableVideoId === videoId || !Number.isFinite(video.duration) || video.duration <= 0 || !(video.currentTime >= video.duration - 0.25 && video.currentTime > 0)) return;
     if (!beginVideoEndHandling(videoId)) {
       return;
     }
@@ -4322,7 +4268,6 @@
     state.videoElement.removeEventListener("timeupdate", handleVideoProgressUpdate2);
     state.videoElement.removeEventListener("durationchange", handleVideoProgressUpdate2);
     state.videoElement.removeEventListener("seeked", handleVideoSeeked);
-    state.videoElement.removeEventListener("pause", handleVideoPaused);
     state.videoElement.removeEventListener("error", handleVideoError);
     state.videoElement = null;
     resetProgressTracker(null);
@@ -4339,13 +4284,12 @@
     video.addEventListener("timeupdate", handleVideoProgressUpdate2);
     video.addEventListener("durationchange", handleVideoProgressUpdate2);
     video.addEventListener("seeked", handleVideoSeeked);
-    video.addEventListener("pause", handleVideoPaused);
     video.addEventListener("error", handleVideoError);
     handleVideoStarted();
   }
   function scanForVideo() {
     if (state.watchNavigationPending) return false;
-    ensurePlayerErrorMonitoring(playerErrorContext);
+    ensurePlayerErrorMonitoring();
     const video = document.querySelector("video.html5-main-video") || document.querySelector("#movie_player video") || document.querySelector("video");
     if (video) {
       attachVideoListeners(video);
@@ -4353,7 +4297,7 @@
       ensurePlaybackWatchdog2();
       return true;
     }
-    detectUnavailableWatchState(playerErrorContext);
+    detectUnavailableWatchState();
     ensurePlaybackWatchdog2();
     return false;
   }

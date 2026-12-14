@@ -348,3 +348,21 @@ h3 {
 .full-page .video-list {
   max-height: none;
 }
+
+@media (max-width: 610px) {
+  .control-row--playback:has(#postponeCurrent:not(.hidden)) {
+    gap: 6px;
+  }
+  .control-row--playback:has(#postponeCurrent:not(.hidden)) .management-button {
+    padding-inline: 7px;
+    gap: 4px;
+  }
+  .control-row--playback #postponeCurrent {
+    min-width: 0;
+    padding-inline: 9px;
+  }
+  .control-row--playback .playback-controls {
+    gap: 2px;
+    padding-inline: 4px;
+  }
+}

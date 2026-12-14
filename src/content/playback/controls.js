@@ -42,21 +42,14 @@ import {
   markPlaybackStarted,
   maybeSendVideoProgress,
   resetProgressTracker,
-  resetVideoEndFallbackMatch,
   resetVideoEndState,
 } from "./progressWatchdog.js";
 import {
   clearQueueEndAnnouncement,
   ensureUserActionListeners,
-  hasRecentUserAction,
   maybeShowQueueEndAnnouncement,
   queueQueueEndAnnouncement,
 } from "./queueEnd.js";
-
-const playerErrorContext = {
-  handlePlaybackAdvanceResponse,
-  setControlsActive,
-};
 
 const playbackActionContext = {
   handlePlaybackAdvanceResponse,
@@ -72,18 +65,17 @@ const playerControlsViewContext = {
 };
 
 function handleVideoUnavailable(details = {}) {
-  return handleVideoUnavailableBase(details, playerErrorContext);
+  return handleVideoUnavailableBase(details);
 }
 
 const playbackProgressContext = {
   handleVideoEnded,
-  hasRecentUserAction,
 };
 
 const playbackWatchdogContext = {
   ...playbackProgressContext,
   detectUnavailableWatchState: () =>
-    detectUnavailableWatchStateBase(playerErrorContext),
+    detectUnavailableWatchStateBase(),
   handleVideoUnavailable,
 };
 
@@ -184,8 +176,8 @@ function handleVideoStarted() {
     resetProgressTracker(videoId);
   }
   state.currentVideoId = videoId;
-  state.lastUnavailableVideoId = null;
-  if (state.videoElement && !state.videoElement.paused) {
+  if (state.videoElement && !state.videoElement.paused && !state.videoElement.ended && !state.videoElement.error) {
+    state.lastUnavailableVideoId = null;
     markPlaybackStarted();
   }
   ensurePlaybackWatchdog();
@@ -238,10 +230,6 @@ function handleVideoError(event) {
   handleVideoUnavailable(event || {});
 }
 
-function handleVideoPaused() {
-  resetVideoEndFallbackMatch();
-}
-
 function handleVideoEnded() {
   const videoId = getCurrentVideoId();
   const video = state.videoElement;
@@ -250,7 +238,10 @@ function handleVideoEnded() {
     !state.watchNavigationPending &&
     parseVideoId(window.location.href) === videoId;
   if (!videoId || !isSamePlayback()) return;
-  if (!hasPlaybackStarted()) return;
+  if (!hasPlaybackStarted() || !video?.ended || video.error || video.seeking ||
+      navigator.onLine === false || state.lastUnavailableVideoId === videoId ||
+      !Number.isFinite(video.duration) || video.duration <= 0 ||
+      !(video.currentTime >= video.duration - 0.25 && video.currentTime > 0)) return;
   if (!beginVideoEndHandling(videoId)) {
     return;
   }
@@ -292,7 +283,6 @@ export function detachVideoListeners() {
   state.videoElement.removeEventListener("timeupdate", handleVideoProgressUpdate);
   state.videoElement.removeEventListener("durationchange", handleVideoProgressUpdate);
   state.videoElement.removeEventListener("seeked", handleVideoSeeked);
-  state.videoElement.removeEventListener("pause", handleVideoPaused);
   state.videoElement.removeEventListener("error", handleVideoError);
   state.videoElement = null;
   resetProgressTracker(null);
@@ -310,14 +300,13 @@ function attachVideoListeners(video) {
   video.addEventListener("timeupdate", handleVideoProgressUpdate);
   video.addEventListener("durationchange", handleVideoProgressUpdate);
   video.addEventListener("seeked", handleVideoSeeked);
-  video.addEventListener("pause", handleVideoPaused);
   video.addEventListener("error", handleVideoError);
   handleVideoStarted();
 }
 
 export function scanForVideo() {
   if (state.watchNavigationPending) return false;
-  ensurePlayerErrorMonitoringBase(playerErrorContext);
+  ensurePlayerErrorMonitoringBase();
   const video =
     document.querySelector("video.html5-main-video") ||
     document.querySelector("#movie_player video") ||
@@ -328,7 +317,7 @@ export function scanForVideo() {
     ensurePlaybackWatchdog();
     return true;
   }
-  detectUnavailableWatchStateBase(playerErrorContext);
+  detectUnavailableWatchStateBase();
   ensurePlaybackWatchdog();
   return false;
 }

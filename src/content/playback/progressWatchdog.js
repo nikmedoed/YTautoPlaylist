@@ -14,18 +14,9 @@ const PROGRESS_UPDATE_INTERVAL_MS = 5000;
 const PLAYBACK_WATCHDOG_INTERVAL_MS = 3000;
 const PLAYBACK_START_TIMEOUT_MS = 15000;
 const PLAYBACK_NO_SOURCE_TIMEOUT_MS = 7000;
-const VIDEO_END_FALLBACK_STABILITY_MS = 450;
-const END_NEAR_PROGRESS = 99;
-const END_NEAR_REMAINING_SECONDS = 1.25;
-
 const videoEndState = {
   videoId: null,
   handled: false,
-};
-
-const videoEndFallbackState = {
-  videoId: null,
-  matchedAt: 0,
 };
 
 const playbackWatchdog = {
@@ -160,15 +151,11 @@ export function ensurePlaybackWatchdog(context = {}) {
 export function resetVideoEndState(videoId = null) {
   videoEndState.videoId = videoId;
   videoEndState.handled = false;
-  videoEndFallbackState.videoId = videoId;
-  videoEndFallbackState.matchedAt = 0;
 }
 
 function markVideoEndHandled(videoId) {
   videoEndState.videoId = videoId;
   videoEndState.handled = true;
-  videoEndFallbackState.videoId = videoId;
-  videoEndFallbackState.matchedAt = 0;
 }
 
 export function beginVideoEndHandling(videoId) {
@@ -183,76 +170,6 @@ export function beginVideoEndHandling(videoId) {
   }
   markVideoEndHandled(videoId);
   return true;
-}
-
-// Fallback for missed ended events. It only advances when progress is near the
-// end, the same video is still active, and duplicate handling is suppressed.
-function maybeTriggerVideoEndFallback(percent = null, context = {}, options = {}) {
-  const source =
-    options && typeof options.source === "string" ? options.source : "unknown";
-  const video = state.videoElement;
-  const videoId = getCurrentVideoId();
-  if (!video || !videoId) {
-    resetVideoEndState(null);
-    return;
-  }
-  if (videoEndState.videoId !== videoId) {
-    resetVideoEndState(videoId);
-  }
-  if (videoEndState.handled) {
-    return;
-  }
-  // A restored browser tab can expose the previous media position with
-  // `ended=true` before this content-script instance has observed playback.
-  // Never turn that stale restored state into a queue advance.
-  if (!hasPlaybackStarted()) {
-    videoEndFallbackState.matchedAt = 0;
-    return;
-  }
-  if (video.seeking) {
-    videoEndFallbackState.matchedAt = 0;
-    return;
-  }
-  if (source === "pause") {
-    videoEndFallbackState.matchedAt = 0;
-    return;
-  }
-  if (video.ended) {
-    context.handleVideoEnded?.();
-    return;
-  }
-  const duration = Number(video.duration);
-  const current = Number(video.currentTime);
-  const remaining =
-    Number.isFinite(duration) && Number.isFinite(current) ? duration - current : null;
-  const normalizedPercent =
-    percent !== null && percent !== undefined ? clampProgressPercent(percent) : null;
-  const reachedProgress =
-    normalizedPercent !== null && normalizedPercent >= END_NEAR_PROGRESS;
-  const reachedRemaining =
-    Number.isFinite(remaining) && remaining <= END_NEAR_REMAINING_SECONDS;
-  const likelyVideoEnd = source !== "seeked" && reachedProgress && reachedRemaining;
-  if (!likelyVideoEnd) {
-    videoEndFallbackState.matchedAt = 0;
-    return;
-  }
-  if (context.hasRecentUserAction?.()) {
-    videoEndFallbackState.matchedAt = 0;
-    return;
-  }
-  const now = Date.now();
-  if (videoEndFallbackState.videoId !== videoId) {
-    videoEndFallbackState.videoId = videoId;
-    videoEndFallbackState.matchedAt = 0;
-  }
-  if (!videoEndFallbackState.matchedAt) {
-    videoEndFallbackState.matchedAt = now;
-    return;
-  }
-  if (now - videoEndFallbackState.matchedAt < VIDEO_END_FALLBACK_STABILITY_MS) {
-    return;
-  }
-  context.handleVideoEnded?.();
 }
 
 export function resetProgressTracker(videoId) {
@@ -322,9 +239,7 @@ export function handleVideoProgressUpdate(context = {}, options = {}) {
   maybeSendVideoProgress(ratio);
   const source =
     options && typeof options.source === "string" ? options.source : "progress";
-  maybeTriggerVideoEndFallback(ratio, context, { source });
-}
-
-export function resetVideoEndFallbackMatch() {
-  videoEndFallbackState.matchedAt = 0;
+  if (video.ended && source !== "seeked" && source !== "pause") {
+    context.handleVideoEnded?.();
+  }
 }

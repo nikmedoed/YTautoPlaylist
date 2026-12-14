@@ -4,6 +4,7 @@ import {
   AUTO_COLLECT_SEEN_IDS_LIMIT,
   DEFAULT_LIST_ID,
   HISTORY_LIMIT,
+  WATCH_HISTORY_LIMIT,
   QUEUE_REMOVAL_LOG_LIMIT,
   WATCHED_PROGRESS_THRESHOLD,
 } from "./constants.js";
@@ -268,6 +269,7 @@ export function mergeSyncStatesConservatively(localInput, remoteInput, base = nu
   const remote = buildSyncState(remoteInput);
   reconcileMembership(local, remote, base);
   const history = mergeDatedEntries(remote.history, local.history, "watchedAt", {
+    limit: WATCH_HISTORY_LIMIT,
     keyFn: listScopedDatedEntryKey,
   });
   const deletedHistory = mergeDatedEntries(

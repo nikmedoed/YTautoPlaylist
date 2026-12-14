@@ -7,6 +7,7 @@ import {
   sanitizeDeletedHistoryEntry,
   sanitizeQueueRemovalEntry,
   HISTORY_LIMIT,
+  WATCH_HISTORY_LIMIT,
   QUEUE_REMOVAL_LOG_LIMIT,
   DEFAULT_LIST_ID,
   sanitizeAutoCollectSeenIds,
@@ -183,6 +184,7 @@ function normalizeActionTimestamp(value) {
 }
 
 export function appendHistory(state, entry, listId, options = {}) {
+  state.history = state.history.filter(item => item.id !== entry.id || item.listId !== listId);
   state.history.unshift(
     sanitizeHistoryEntry({
       ...entry,
@@ -190,7 +192,13 @@ export function appendHistory(state, entry, listId, options = {}) {
       watchedAt: normalizeActionTimestamp(options.watchedAt),
     })
   );
-  state.history = state.history.slice(0, HISTORY_LIMIT);
+  state.history = state.history.slice(0, WATCH_HISTORY_LIMIT);
+  // Older entries need display and playback metadata only.
+  const older = state.history[HISTORY_LIMIT];
+  if (older) {
+    delete older.description;
+    delete older.tags;
+  }
 }
 
 export function ensureDeletedHistory(state) {
@@ -218,6 +226,9 @@ export function appendQueueRemoval(state, entry, listId, options = {}) {
     const removals = ensureQueueRemovals(state);
     const sanitized = sanitizeQueueRemovalEntry({
       id: entry?.id,
+      kind: options.kind,
+      title: entry?.title,
+      channelTitle: entry?.channelTitle,
       listId,
       removedAt: normalizeActionTimestamp(options.removedAt),
     });
@@ -252,7 +263,7 @@ export function appendDeletedHistory(state, entry, listId, options = {}) {
     state.deletedHistory.unshift(sanitized);
     state.deletedHistory = state.deletedHistory.slice(0, HISTORY_LIMIT);
     appendQueueRemoval(state, sanitized, listId, {
-      removedAt: sanitized.deletedAt,
+      removedAt: sanitized.deletedAt, kind: "deleted",
     });
   } catch {
     /* ignore invalid entry */

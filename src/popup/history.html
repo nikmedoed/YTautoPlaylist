@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>История очереди</title>
+  <link rel="stylesheet" href="styles/base.css">
+  <link rel="stylesheet" href="styles/history.css">
+</head>
+<body class="full-page">
+  <main>
+    <header>
+      <h1>История очереди</h1>
+      <span id="count"></span>
+    </header>
+    <nav aria-label="Раздел истории">
+      <button data-kind="watched" aria-pressed="true">Просмотренные</button>
+      <button data-kind="deleted" aria-pressed="false">Удалённые</button>
+      <button data-kind="legacy" aria-pressed="false" hidden>Без категории</button>
+    </nav>
+    <p id="description" hidden>В старой версии причина выбытия не записывалась. Эти видео можно вернуть в исходную очередь.</p>
+    <section aria-label="Фильтры">
+      <select aria-label="Исходный список" id="list"><option value="">Все списки</option></select>
+      <input type="date" aria-label="Дата" id="date">
+      <label><input type="checkbox" id="selectAll"> Выбрать все</label>
+    </section>
+    <div id="viewport" tabindex="0" aria-label="История по времени">
+      <div id="rows" role="list"></div>
+      <p id="empty">Загрузка…</p>
+    </div>
+    <footer>
+      <span id="status" role="status">Для диапазона отметьте первое видео, затем с Shift последнее.</span>
+      <button hidden id="clear">Снять выбор</button>
+      <button hidden id="restore">Вернуть в очередь</button>
+    </footer>
+  </main>
+  <script type="module" src="../../build/history.js"></script>
+</body>
+</html>

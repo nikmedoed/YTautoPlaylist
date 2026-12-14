@@ -1,5 +1,6 @@
 // Presentation-state builder for UI consumers. Converts raw store state into popup/content friendly list and queue details.
-import { getState, sanitizeState, sanitizeVideoProgressMap } from "../state/index.js";
+import { queueHistory } from "./history.js";
+import { HISTORY_LIMIT, getState, sanitizeState, sanitizeVideoProgressMap } from "../state/index.js";
 import {
   AUTO_COLLECT_COOLDOWN_MS,
   ensureAutoCollectMeta,
@@ -18,6 +19,7 @@ export function buildPresentationState(stateInput) {
       length: list.queue.length,
       revision: Number.isInteger(list.revision) ? list.revision : 0,
     }));
+  const events = queueHistory(state, state.currentListId);
   const currentList = state.lists[state.currentListId];
   return {
     lists: listsMeta,
@@ -35,8 +37,9 @@ export function buildPresentationState(stateInput) {
           currentIndex: currentList.currentIndex,
         }
       : null,
-    history: state.history,
-    deletedHistory: state.deletedHistory,
+    history: events.filter(item => item.kind === "watched").slice(0, HISTORY_LIMIT),
+    deletedHistory: events.filter(item => item.kind === "deleted").slice(0, HISTORY_LIMIT),
+    legacyHistoryCount: events.filter(item => item.kind === "legacy").length,
     autoCollect: {
       lastRunAt: autoMeta.lastRunAt || 0,
       lastAdded: autoMeta.lastAdded || 0,

@@ -165,7 +165,7 @@ async function recordWatchedVideo(videoId, listId, playbackTabId) {
     const nextEntry = list.queue[index + 1];
     let listChanged = false;
     if (shouldRemove) {
-      appendQueueRemoval(state, entry, list.id, { removedAt: watchedAt });
+      appendQueueRemoval(state, entry, list.id, { removedAt: watchedAt, kind: "watched" });
       list.queue.splice(index, 1);
       adjustIndexAfterRemoval(list, index);
       listChanged = true;
@@ -191,6 +191,30 @@ export async function markVideoWatched(videoId, { listId = null } = {}) {
   if (!videoId) return getState();
   const { state } = await recordWatchedVideo(videoId, listId);
   return state;
+}
+
+// A confirmed deletion is recoverable from Deleted, never recorded as watched.
+export async function removeMissingPlaybackVideo(videoId, tabId, listId) {
+  let finished = false;
+  const state = await withState(state => {
+    if (!Number.isInteger(tabId) || state.currentTabId !== tabId ||
+        state.currentVideoId !== videoId || state.currentListId !== listId) return state;
+    const list = state.lists[listId];
+    if (!list || list.freeze) return state;
+    const index = list.queue.findIndex(entry => entry.id === videoId);
+    if (index < 0) return state;
+    const [entry] = list.queue.splice(index, 1);
+    appendDeletedHistory(state, entry, listId, { reason: "missing" });
+    if (listId === DEFAULT_LIST_ID) rememberAutoCollectSeenIds(state, [videoId]);
+    adjustIndexAfterRemoval(list, index);
+    state.currentVideoId = list.queue[index]?.id ?? null;
+    if (state.currentVideoId) list.currentIndex = index;
+    if (!list.queue.length && listId !== DEFAULT_LIST_ID) markListEmpty(state, list);
+    bumpListRevision(list);
+    finished = true;
+    return state;
+  });
+  return { state, finished };
 }
 
 export async function finishPlaybackVideo(videoId, tabId) {
@@ -293,7 +317,7 @@ function moveVideoInState(state, videoId, targetListId, sourceListId) {
   if (list.id === targetListId) return false;
   const movedAt = Date.now();
   const [entry] = list.queue.splice(index, 1);
-  appendQueueRemoval(state, entry, list.id, { removedAt: movedAt });
+  appendQueueRemoval(state, entry, list.id, { removedAt: movedAt, kind: "moved" });
   adjustIndexAfterRemoval(list, index);
   bumpListRevision(list);
   if (list.id !== DEFAULT_LIST_ID && !list.queue.length) {

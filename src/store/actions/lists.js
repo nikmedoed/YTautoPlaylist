@@ -238,7 +238,7 @@ export async function moveAllVideos(sourceListId, targetListId) {
     const sourceWasDefault = sourceListId === DEFAULT_LIST_ID;
     const removedAt = Date.now();
     for (const entry of source.queue) {
-      appendQueueRemoval(state, entry, source.id, { removedAt });
+      appendQueueRemoval(state, entry, source.id, { removedAt, kind: "moved" });
     }
     source.queue = [];
     source.currentIndex = null;

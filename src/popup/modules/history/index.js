@@ -53,10 +53,19 @@ export function createHistoryController({
   const buttons = Array.isArray(modeButtons) ? modeButtons.filter(Boolean) : [];
   let currentMode = "latest";
   let lastState = null;
+  const titleRequests = new Map();
 
   if (historyList) {
     historyList.setAttribute("role", "tabpanel");
   }
+
+  const openHistory = document.getElementById("openHistory");
+  openHistory?.addEventListener("click", () => {
+    const url = new URL(chrome.runtime.getURL("src/popup/history.html"));
+    if (currentMode === "deleted") url.searchParams.set("mode", "removed");
+    if (lastState?.currentListId) url.searchParams.set("listId", lastState.currentListId);
+    chrome.tabs.create({ url: url.href });
+  });
 
   function updateButtonsState() {
     let activeId = null;
@@ -109,7 +118,9 @@ export function createHistoryController({
 
     if (!items.length) {
       if (historyEmpty) {
-        historyEmpty.textContent = modeConfig.emptyText;
+        historyEmpty.textContent = state?.legacyHistoryCount
+          ? `Нет видео для возврата в этом разделе. Вся история → Без категории — ${state.legacyHistoryCount}.`
+          : currentMode === "deleted" ? "Нет удалённых видео для возврата" : "Нет просмотренных видео для возврата";
         historyEmpty.hidden = false;
       }
       return;
@@ -118,6 +129,7 @@ export function createHistoryController({
       historyEmpty.textContent = modeConfig.emptyText;
       historyEmpty.hidden = true;
     }
+    const missing = [];
     items.forEach((entry, index) => {
       if (typeof limit === "number" && rendered >= limit) {
         return;
@@ -125,7 +137,7 @@ export function createHistoryController({
       const position = Number.isInteger(entry.__historyPosition)
         ? entry.__historyPosition
         : index;
-      const dataset = { id: entry.id, position };
+      const dataset = { id: entry.id, position, listId: entry.listId || "", timestamp: entry.timestamp };
 
       const detailParts = buildDetailParts(entry, {
         listIdKey: "listId",
@@ -136,7 +148,7 @@ export function createHistoryController({
       const restoreAction = isDeletedMode ? "restore-deleted" : "restore";
       const restoreTitle = isDeletedMode
         ? "Восстановить в список"
-        : "Вернуть в очередь";
+        : currentMode === "latest" ? "Вернуть и воспроизвести" : "Вернуть без запуска";
 
       const element = createVideoItem(entry, {
         tag: "li",
@@ -161,10 +173,25 @@ export function createHistoryController({
         ],
       });
 
+      if (!entry.title) missing.push([entry.id, element]);
       historyList.appendChild(element);
       rendered += 1;
     });
 
+    if (missing.length) {
+      const ids = missing.map(([id]) => id).filter(id => !titleRequests.has(id));
+      if (ids.length) {
+        const batch = sendMessage("playlist:historyTitles", { ids }).catch(() => null);
+        for (const id of ids) titleRequests.set(id, batch);
+      }
+      for (const [id, element] of missing) {
+        titleRequests.get(id).then(result => {
+          const title = result?.titles?.find(item => item.id === id)?.title;
+          const node = element.querySelector(".video-title");
+          if (title && node) node.textContent = title;
+        });
+      }
+    }
     if (rendered === 0 && historyEmpty) {
       historyEmpty.hidden = false;
     }
@@ -195,12 +222,14 @@ export function createHistoryController({
     const li = event.target.closest(".video-item");
     if (!li) return;
     const position = Number(li.dataset.position || "0");
+    const target = { id: li.dataset.id, listId: li.dataset.listId,
+      watchedAt: Number(li.dataset.timestamp), removedAt: Number(li.dataset.timestamp) };
     if (restoreDeletedBtn) {
       setStatus("Восстанавливаю видео...", "info");
       hideMoveMenu();
-      sendMessage("playlist:restoreDeleted", { position })
+      sendMessage("playlist:restoreDeleted", { position, target })
         .then((state) => {
-          if (state) onStateChange(state);
+          if (state) onStateChange(state.state || state);
         })
         .catch((err) => {
           console.error(err);
@@ -210,9 +239,10 @@ export function createHistoryController({
     }
     setStatus("Возвращаю видео...", "info");
     hideMoveMenu();
-    sendMessage("playlist:playPrevious", { position, placement: "beforeCurrent" })
+    sendMessage(currentMode === "latest" ? "playlist:playPrevious" : "playlist:restoreRecent",
+      { position, target, placement: "beforeCurrent", id: li.dataset.id, listId: li.dataset.listId })
       .then((state) => {
-        if (state) onStateChange(state);
+        if (state) onStateChange(state.state || state);
       })
       .catch((err) => {
         console.error(err);

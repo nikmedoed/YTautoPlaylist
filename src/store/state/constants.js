@@ -21,6 +21,7 @@ export const DRIVE_PLAYLIST_BACKUP_LIMIT = 9;
 export const SYNC_ALARM_NAME = "runtimePlaylistSyncFlush";
 const LIST_CONTENT_PREFIX = "runtimePlaylistList:";
 export const HISTORY_LIMIT = 10;
+export const WATCH_HISTORY_LIMIT = 200;
 export const DEFAULT_LIST_ID = "default";
 export const DEFAULT_LIST_NAME = "Основной";
 export const VIDEO_PROGRESS_LIMIT = 500;

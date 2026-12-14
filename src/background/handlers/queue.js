@@ -3,12 +3,16 @@ import {
   getNextQueueEntry,
   getPresentationState,
   getState,
-  HISTORY_LIMIT,
+  QUEUE_REMOVAL_LOG_LIMIT,
   moveAllVideos,
   postponeVideo,
   postponeVideos,
   reorderQueue,
   restoreDeletedEntry,
+  removalCandidates,
+  watchedEntries,
+  queueHistory,
+  restoreWithoutPlaying,
   setCurrentList,
 } from "../../store/index.js";
 import { parsePlaylistId, parseVideoId } from "../../utils.js";
@@ -16,9 +20,10 @@ import {
   requestAccountSyncFlush,
   refreshRemoteAccountSync,
 } from "../accountSync.js";
-import { fetchPlaylistVideoIds } from "../collector.js";
+import { fetchPlaylistVideoIds, fetchVideoEntries } from "../collector.js";
 import {
   addEntries,
+  applyMutation,
   handleAddByIds,
   handleMoveVideos,
   handleRemoveVideos,
@@ -125,7 +130,69 @@ export const queueHandlers = {
     );
   },
 
+  async "playlist:restoreRecent"(message) {
+    if (message.target) return mutateAndPresent(() =>
+      restoreWithoutPlaying([message.target], [], false, true));
+    return mutateAndPresent(() => restoreWithoutPlaying(
+      [{ id: message.id, listId: message.listId }], [], true));
+  },
+
+  async "playlist:queueHistory"() {
+    const state = await getState();
+    return { entries: queueHistory(state), currentListId: state.currentListId,
+      lists: state.listOrder.map(id => ({ id, name: state.lists[id].name })) };
+  },
+
+  async "playlist:watchedHistory"() {
+    return { entries: watchedEntries(await getState()) };
+  },
+
+  async "playlist:restoreWatched"(message) {
+    const selected = message.entries.filter(item => Number.isFinite(item.watchedAt));
+    const result = await applyMutation(() => restoreWithoutPlaying(selected, [], false, true));
+    const present = selected.filter(item =>
+      result.lists[item.listId]?.queue.some(entry => entry.id === item.id)).length;
+    return { present };
+  },
+
+  async "playlist:removalLog"() {
+    return { entries: removalCandidates(await getState()).filter(item => item.kind === "deleted") };
+  },
+
+  async "playlist:historyTitles"(message) {
+    const ids = message.ids.slice(0, 50).map(parseVideoId).filter(Boolean);
+    const items = await fetchVideoEntries(ids).catch(() => []);
+    const titles = items.map(({ id, title, channelTitle }) => ({ id, title, channelTitle }));
+    // Older removal records have no metadata. Public videos can still be
+    // identified when the authenticated Data API is unavailable.
+    const missing = ids.filter(id => !titles.some(item => item.id === id && item.title));
+    await Promise.all(missing.map(async id => {
+      try {
+        const url = new URL("https://www.youtube.com/oembed");
+        url.searchParams.set("url", "https://www.youtube.com/watch?v=" + id);
+        url.searchParams.set("format", "json");
+        const response = await fetch(url, { credentials: "omit", signal: AbortSignal.timeout(4000) });
+        if (!response.ok) return;
+        const info = await response.json();
+        if (info.title) titles.push({ id, title: info.title, channelTitle: info.author_name });
+      } catch {
+        // Unavailable videos still have a thumbnail link and a restore action.
+      }
+    }));
+    return { titles };
+  },
+
+  async "playlist:restoreRemovals"(message) {
+    const selected = message.entries;
+    const metadata = await fetchVideoEntries(selected.map(item => item.id)).catch(() => []);
+    const result = await applyMutation(() => restoreWithoutPlaying(selected, metadata));
+    const present = selected.filter(item =>
+      result.lists[item.listId]?.queue.some(entry => entry.id === item.id)).length;
+    return { state: await getPresentationState(), present };
+  },
+
   async "playlist:restoreDeleted"(message) {
+    if (message.target) return mutateAndPresent(() => restoreWithoutPlaying([message.target]));
     const position =
       typeof message?.position === "number" && Number.isInteger(message.position)
         ? message.position
@@ -142,7 +209,7 @@ export const queueHandlers = {
   },
 
   async "playlist:getHistoryLimit"() {
-    return { limit: HISTORY_LIMIT };
+    return { limit: QUEUE_REMOVAL_LOG_LIMIT };
   },
 
   async "playlist:reorder"(message) {
