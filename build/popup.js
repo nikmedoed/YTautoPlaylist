@@ -3314,8 +3314,14 @@ async function chooseCloudVersion(sendMessage2) {
 var AUTO_REFRESH_MS = 2 * 60 * 1e3;
 function friendlySyncError(error) {
   const text = String(error || "");
-  if (/invalid-drive|incomplete-drive/.test(text)) {
-    return "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u043E\u0431\u043B\u0430\u0447\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B.";
+  if (/incomplete-drive/.test(text)) {
+    return "Drive \u0432\u0435\u0440\u043D\u0443\u043B \u043D\u0435 \u0432\u0441\u0435 \u0432\u0435\u0440\u0441\u0438\u0438 \u0441\u043F\u0438\u0441\u043A\u043E\u0432. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B.";
+  }
+  if (/invalid-drive-replica/.test(text)) {
+    return "\u041E\u0448\u0438\u0431\u043A\u0430 \u0432 \u0434\u0430\u043D\u043D\u044B\u0445 \u043E \u0432\u0435\u0440\u0441\u0438\u044F\u0445 \u043E\u0434\u043D\u043E\u0433\u043E \u0438\u0437 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B.";
+  }
+  if (/invalid-drive-snapshot/.test(text)) {
+    return "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u043E\u0432\u0435\u0440\u0438\u0442\u044C \u0441\u043E\u0434\u0435\u0440\u0436\u0438\u043C\u043E\u0435 \u043E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u043A\u043E\u043F\u0438\u0438. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B.";
   }
   if (/newer-local-changes/.test(text)) return "\u0421\u043F\u0438\u0441\u043A\u0438 \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u0438\u0441\u044C. \u041E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u0437\u0430\u043F\u043B\u0430\u043D\u0438\u0440\u043E\u0432\u0430\u043D\u0430 \u043F\u043E\u0432\u0442\u043E\u0440\u043D\u043E.";
   if (/401|authError|invalid.*credentials|token unavailable|not signed in|OAuth|login required/i.test(text)) {
@@ -3453,20 +3459,14 @@ function createPopupSyncController({
   if (pullBtn) pullBtn.title = "\u041F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0441 \u0434\u0440\u0443\u0433\u0438\u0445 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432 \u0438 \u043E\u0431\u044A\u0435\u0434\u0438\u043D\u0438\u0442\u044C \u0441 \u043C\u0435\u0441\u0442\u043D\u044B\u043C\u0438";
   const buttons = [pullBtn, pushBtn, restoreBtn, replaceBtn].filter(Boolean);
   let refreshTimer = null;
-  let refreshInFlight = false;
+  let refreshId = 0;
   let busy = false;
-  function updateButtonState() {
-    buttons.forEach((button) => {
-      button.disabled = busy;
-      button.classList.toggle("is-loading", busy);
-    });
-    if (restoreBtn) {
-      restoreBtn.disabled = busy;
-    }
-  }
-  function setBusy(value) {
-    busy = Boolean(value);
-    updateButtonState();
+  stateEl?.setAttribute("role", "status");
+  function showProgress(label) {
+    if (!stateEl) return;
+    stateEl.textContent = label;
+    stateEl.dataset.kind = "busy";
+    stateEl.title = label;
   }
   function renderStatus(status) {
     if (!stateEl) return;
@@ -3479,15 +3479,15 @@ function createPopupSyncController({
       metaEl.title = summary.title;
       metaEl.dataset.kind = summary.kind;
     }
-    updateButtonState();
   }
   async function refresh({ refreshRemote = false } = {}) {
-    if (refreshInFlight) return;
-    refreshInFlight = true;
+    if (busy) return;
+    const id = ++refreshId;
     try {
       const status = await sendMessage2("sync:getStatus", { refreshRemote });
-      renderStatus(status);
+      if (id === refreshId) renderStatus(status);
     } catch (err) {
+      if (id !== refreshId) return;
       console.error("Failed to load popup sync status", err);
       if (stateEl) {
         stateEl.textContent = "\u0421\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u044F \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430";
@@ -3497,8 +3497,6 @@ function createPopupSyncController({
         metaEl.textContent = "";
         metaEl.removeAttribute("data-kind");
       }
-    } finally {
-      refreshInFlight = false;
     }
   }
   function scheduleRefresh(delay2 = 500) {
@@ -3513,12 +3511,27 @@ function createPopupSyncController({
   window.setInterval(() => {
     refresh({ refreshRemote: false });
   }, AUTO_REFRESH_MS);
-  async function runAction(action, message, afterLocalChange = false) {
+  async function runAction(label, action, message) {
+    if (busy) return;
+    busy = true;
+    ++refreshId;
+    buttons.forEach((button) => {
+      button.disabled = true;
+    });
+    showProgress(label);
+    const started = performance.now();
+    const tick = () => {
+      if (!metaEl) return;
+      metaEl.textContent = Math.floor((performance.now() - started) / 1e3) + " \u0441";
+      metaEl.title = "\u041F\u0440\u043E\u0448\u043B\u043E \u0432\u0440\u0435\u043C\u0435\u043D\u0438";
+      metaEl.dataset.kind = "busy";
+    };
+    tick();
+    const timer = window.setInterval(tick, 1e3);
     try {
-      setBusy(true);
       const result = await action();
-      await refresh({ refreshRemote: true });
-      if (afterLocalChange && (result?.playlistImported || result?.driveImported || result?.restored)) {
+      if (result?.playlistImported || result?.driveImported || result?.restored) {
+        showProgress("\u041E\u0431\u043D\u043E\u0432\u043B\u044F\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026");
         await refreshState2();
       }
       const outcome = message(result);
@@ -3527,14 +3540,21 @@ function createPopupSyncController({
       setStatus2(text, kind, 2200);
     } catch (err) {
       console.error("Popup sync action failed", err);
-      await refresh();
       setStatus2("\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0432\u044B\u043F\u043E\u043B\u043D\u0438\u0442\u044C \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0430\u0446\u0438\u044E", "error", 3e3);
     } finally {
-      setBusy(false);
+      window.clearInterval(timer);
+      busy = false;
+      buttons.forEach((button) => {
+        button.disabled = false;
+      });
+      if (metaEl) metaEl.textContent = "";
+      if (stateEl) stateEl.dataset.kind = "";
+      void refresh();
     }
   }
   pullBtn?.addEventListener("click", () => {
     runAction(
+      "\u041E\u0431\u044A\u0435\u0434\u0438\u043D\u044F\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026",
       () => sendMessage2("sync:pullRemote"),
       (result) => {
         if (!isBenignSyncError(result?.driveReason) && result.driveReason !== "local-pending") {
@@ -3543,33 +3563,33 @@ function createPopupSyncController({
         if (result.driveReason === "no-drive-remote") return "\u041E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0438 \u0441\u043F\u0438\u0441\u043A\u043E\u0432 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442";
         if (result.driveReason === "local-pending") return "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043E\u0436\u0438\u0434\u0430\u044E\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438";
         return result.playlistImported ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u043E\u0431\u044A\u0435\u0434\u0438\u043D\u0435\u043D\u044B" : "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B";
-      },
-      true
+      }
     );
   });
   pushBtn?.addEventListener("click", () => {
     runAction(
+      "\u041E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026",
       () => sendMessage2("sync:pushLocal"),
-      (result) => result?.drivePushed ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E" : result?.driveReason === "unchanged" ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B" : { text: friendlySyncError(result?.driveReason), kind: "error" },
-      true
+      (result) => result?.drivePushed ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E" : result?.driveReason === "unchanged" ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B" : { text: friendlySyncError(result?.driveReason), kind: "error" }
     );
   });
   replaceBtn?.addEventListener("click", () => {
     if (!window.confirm("\u0417\u0430\u043C\u0435\u043D\u0438\u0442\u044C \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0438 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u043E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439? \u041D\u0435\u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0431\u0443\u0434\u0443\u0442 \u0437\u0430\u043C\u0435\u043D\u0435\u043D\u044B.")) return;
     runAction(
+      "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026",
       () => sendMessage2("sync:replaceLocalFromRemote"),
-      (result) => result?.playlistImported ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0437\u0430\u043C\u0435\u043D\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: friendlySyncError(result?.driveReason), kind: "error" },
-      true
+      (result) => result?.playlistImported ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438 \u0437\u0430\u043C\u0435\u043D\u0435\u043D\u044B \u0438\u0437 \u043E\u0431\u043B\u0430\u043A\u0430" : { text: friendlySyncError(result?.driveReason), kind: "error" }
     );
   });
   restoreBtn?.addEventListener("click", () => {
     runAction(
+      "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u0432\u0435\u0440\u0441\u0438\u0438\u2026",
       async () => {
         const hash = await chooseCloudVersion(sendMessage2);
+        if (hash) showProgress("\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u0430\u0432\u043B\u0438\u0432\u0430\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026");
         return hash ? sendMessage2("sync:restoreCloudVersion", { hash }) : { cancelled: true };
       },
-      (result) => result?.cancelled ? "\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u043E" : result?.restored ? "\u041E\u0442\u043A\u0430\u0442 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D" : { text: result?.reason === "no-playlist-backup" ? "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430" : friendlySyncError(result?.reason), kind: "error" },
-      true
+      (result) => result?.cancelled ? "\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u043E\u0442\u043C\u0435\u043D\u0435\u043D\u043E" : result?.restored ? "\u041E\u0442\u043A\u0430\u0442 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D" : { text: result?.reason === "no-playlist-backup" ? "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u0432\u0435\u0440\u0441\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430" : friendlySyncError(result?.reason), kind: "error" }
     );
   });
   return { refresh, scheduleRefresh };

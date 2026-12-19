@@ -1,4 +1,6 @@
 // An expired token must recover silently, after Chrome finishes evicting it.
+import { parseDrivePayload } from "../src/store/state/driveSyncPayload.js";
+import { hashString } from "../src/store/state/syncSnapshotCore.js";
 import assert from "node:assert/strict";
 import { findDriveFile } from "../src/store/state/driveClient.js";
 import { clearToken } from "../src/auth.js";
@@ -46,4 +48,17 @@ try {
 } finally {
   globalThis.chrome = originalChrome;
   globalThis.fetch = originalFetch;
+}
+
+{
+  const state = { listOrder: ['default'], lists: { default: { queue: [{ id: 'legacy00001', addedAt: 1 }] } } };
+  const raw = { version: 1, playlist: { state, manifest: { version: 1, hash: hashString(JSON.stringify(state)) } } };
+  const migrated = parseDrivePayload(raw);
+  assert.equal(migrated.playlist.state.lists.default.queue[0].id, 'legacy00001');
+  assert.ok(parseDrivePayload(JSON.parse(JSON.stringify({ version: 1, playlist: migrated.playlist }))));
+  state.lists.default.queue = [];
+  assert.equal(parseDrivePayload(raw, { legacy: true }), null);
+  delete raw.playlist.manifest;
+  assert.equal(parseDrivePayload(raw), null);
+  console.log('Original checksums survive schema migration and mismatched checksums fail closed');
 }

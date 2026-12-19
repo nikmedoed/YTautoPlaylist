@@ -61,7 +61,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     target?.addEventListener("change", markUnsaved, true);
   });
   updateSaveButtons();
-  function setSyncBusy(busy) {
+  const progress = document.getElementById("syncProgress");
+  const elapsed = document.getElementById("syncElapsed");
+  let syncTimer;
+  function setSyncBusy(label) {
+    const busy = Boolean(label);
+    window.clearInterval(syncTimer);
+    progress.hidden = !busy;
+    syncStatus.hidden = busy;
+    if (busy) {
+      document.getElementById("syncProgressLabel").textContent = label;
+      const started = performance.now();
+      elapsed.textContent = "0 с";
+      syncTimer = window.setInterval(() => {
+        elapsed.textContent = Math.floor((performance.now() - started) / 1000) + " с";
+      }, 1000);
+    }
     [
       pullSyncBtn,
       pushSyncBtn,
@@ -69,7 +84,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     ].forEach((button) => {
       if (!button) return;
       button.disabled = busy;
-      button.classList.toggle("is-loading", busy);
+      button.hidden = busy;
     });
   }
   async function refreshSyncStatus(message = "", { refreshRemote = false } = {}) {
@@ -83,7 +98,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   pullSyncBtn?.addEventListener("click", async () => {
     try {
-      setSyncBusy(true);
+      setSyncBusy("Объединяем списки…");
       const result = await pullRemoteSync();
       const reason = result?.driveReason;
       await refreshSyncStatus(result?.playlistImported ? "Списки объединены."
@@ -108,7 +123,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
     try {
-      setSyncBusy(true);
+      setSyncBusy("Отправляем списки…");
       const result = await pushLocalSync();
       const message = result?.drivePushed
         ? "Списки отправлены в облако."
@@ -129,7 +144,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     );
     if (!ok) return;
     try {
-      setSyncBusy(true);
+      setSyncBusy("Загружаем списки…");
       const result = await replaceLocalFromRemoteSync();
       const changed = result?.playlistImported || result?.settingsImported;
       await refreshSyncStatus(changed
@@ -148,9 +163,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   syncStatus?.addEventListener("click", async (event) => {
     if (!event.target.closest("#refreshSyncStatus")) return;
     try {
-      setSyncBusy(true);
-      const refreshButton = syncStatus.querySelector("#refreshSyncStatus");
-      refreshButton?.classList.add("is-loading");
+      setSyncBusy("Проверяем облако…");
       await refreshSyncStatus("Статус облака обновлён.", { refreshRemote: true });
     } catch (err) {
       console.error("Failed to refresh sync status", err);

@@ -41,6 +41,13 @@ function removalEvents(state, known = null) {
   };
   for (const item of state.queueRemovals) add(item.id, item.listId, item.removedAt);
   for (const item of state.deletedHistory) add(item.id, item.listId, item.deletedAt);
+  // Older builds recorded completion in history without a queue removal.
+  // Only a new completion counts, so a deliberate later re-add survives.
+  for (const item of state.history) {
+    if (item.listId && !state.lists[item.listId]?.freeze) {
+      add(item.id, item.listId, item.watchedAt);
+    }
+  }
   return keys;
 }
 

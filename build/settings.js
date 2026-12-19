@@ -2370,7 +2370,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     target?.addEventListener("change", markUnsaved, true);
   });
   updateSaveButtons();
-  function setSyncBusy(busy) {
+  const progress = document.getElementById("syncProgress");
+  const elapsed = document.getElementById("syncElapsed");
+  let syncTimer;
+  function setSyncBusy(label) {
+    const busy = Boolean(label);
+    window.clearInterval(syncTimer);
+    progress.hidden = !busy;
+    syncStatus.hidden = busy;
+    if (busy) {
+      document.getElementById("syncProgressLabel").textContent = label;
+      const started = performance.now();
+      elapsed.textContent = "0 \u0441";
+      syncTimer = window.setInterval(() => {
+        elapsed.textContent = Math.floor((performance.now() - started) / 1e3) + " \u0441";
+      }, 1e3);
+    }
     [
       pullSyncBtn,
       pushSyncBtn,
@@ -2378,7 +2393,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     ].forEach((button) => {
       if (!button) return;
       button.disabled = busy;
-      button.classList.toggle("is-loading", busy);
+      button.hidden = busy;
     });
   }
   async function refreshSyncStatus(message = "", { refreshRemote = false } = {}) {
@@ -2392,7 +2407,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   pullSyncBtn?.addEventListener("click", async () => {
     try {
-      setSyncBusy(true);
+      setSyncBusy("\u041E\u0431\u044A\u0435\u0434\u0438\u043D\u044F\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026");
       const result = await pullRemoteSync();
       const reason = result?.driveReason;
       await refreshSyncStatus(result?.playlistImported ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u043E\u0431\u044A\u0435\u0434\u0438\u043D\u0435\u043D\u044B." : reason === "unchanged" ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B." : reason === "local-pending" ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u043E\u0436\u0438\u0434\u0430\u044E\u0442 \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0438." : reason === "no-drive-remote" ? "\u041E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442." : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043E\u0431\u043B\u0430\u0447\u043D\u044B\u0435 \u0441\u043F\u0438\u0441\u043A\u0438.");
@@ -2412,7 +2427,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
     try {
-      setSyncBusy(true);
+      setSyncBusy("\u041E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026");
       const result = await pushLocalSync();
       const message = result?.drivePushed ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u044B \u0432 \u043E\u0431\u043B\u0430\u043A\u043E." : result?.driveReason === "unchanged" ? "\u0421\u043F\u0438\u0441\u043A\u0438 \u0443\u0436\u0435 \u0430\u043A\u0442\u0443\u0430\u043B\u044C\u043D\u044B." : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u0441\u043F\u0438\u0441\u043A\u0438 \u0432 \u043E\u0431\u043B\u0430\u043A\u043E.";
       await refreshSyncStatus(message);
@@ -2429,7 +2444,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     );
     if (!ok) return;
     try {
-      setSyncBusy(true);
+      setSyncBusy("\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0438\u2026");
       const result = await replaceLocalFromRemoteSync();
       const changed = result?.playlistImported || result?.settingsImported;
       await refreshSyncStatus(changed ? "\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u0437\u0430\u043C\u0435\u043D\u0435\u043D\u044B \u043E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0435\u0439." : "\u041E\u0431\u043B\u0430\u0447\u043D\u043E\u0439 \u0432\u0435\u0440\u0441\u0438\u0438 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442.");
@@ -2446,9 +2461,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   syncStatus?.addEventListener("click", async (event) => {
     if (!event.target.closest("#refreshSyncStatus")) return;
     try {
-      setSyncBusy(true);
-      const refreshButton = syncStatus.querySelector("#refreshSyncStatus");
-      refreshButton?.classList.add("is-loading");
+      setSyncBusy("\u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0435\u043C \u043E\u0431\u043B\u0430\u043A\u043E\u2026");
       await refreshSyncStatus("\u0421\u0442\u0430\u0442\u0443\u0441 \u043E\u0431\u043B\u0430\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0451\u043D.", { refreshRemote: true });
     } catch (err) {
       console.error("Failed to refresh sync status", err);

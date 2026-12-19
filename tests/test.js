@@ -267,3 +267,4 @@ execFileSync(process.execPath, [fileURLToPath(new URL('./driveClient.test.js', i
 });
 
 await import('./playbackRecovery.test.js');
+await import('./popupSync.test.js');

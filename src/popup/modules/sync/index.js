@@ -4,8 +4,14 @@ const AUTO_REFRESH_MS = 2 * 60 * 1000;
 
 function friendlySyncError(error) {
   const text = String(error || "");
-  if (/invalid-drive|incomplete-drive/.test(text)) {
-    return "Не удалось проверить облачные списки. Локальные изменения сохранены.";
+  if (/incomplete-drive/.test(text)) {
+    return "Drive вернул не все версии списков. Локальные изменения сохранены.";
+  }
+  if (/invalid-drive-replica/.test(text)) {
+    return "Ошибка в данных о версиях одного из устройств. Локальные изменения сохранены.";
+  }
+  if (/invalid-drive-snapshot/.test(text)) {
+    return "Не удалось проверить содержимое облачной копии. Локальные изменения сохранены.";
   }
   if (/newer-local-changes/.test(text)) return "Списки изменились. Отправка запланирована повторно.";
   if (/401|authError|invalid.*credentials|token unavailable|not signed in|OAuth|login required/i.test(text)) {
@@ -161,22 +167,16 @@ export function createPopupSyncController({
   if (pullBtn) pullBtn.title = "Получить изменения с других устройств и объединить с местными";
   const buttons = [pullBtn, pushBtn, restoreBtn, replaceBtn].filter(Boolean);
   let refreshTimer = null;
-  let refreshInFlight = false;
+  let refreshId = 0;
   let busy = false;
 
-  function updateButtonState() {
-    buttons.forEach((button) => {
-      button.disabled = busy;
-      button.classList.toggle("is-loading", busy);
-    });
-    if (restoreBtn) {
-      restoreBtn.disabled = busy;
-    }
-  }
+  stateEl?.setAttribute("role", "status");
 
-  function setBusy(value) {
-    busy = Boolean(value);
-    updateButtonState();
+  function showProgress(label) {
+    if (!stateEl) return;
+    stateEl.textContent = label;
+    stateEl.dataset.kind = "busy";
+    stateEl.title = label;
   }
 
   function renderStatus(status) {
@@ -190,16 +190,16 @@ export function createPopupSyncController({
       metaEl.title = summary.title;
       metaEl.dataset.kind = summary.kind;
     }
-    updateButtonState();
   }
 
   async function refresh({ refreshRemote = false } = {}) {
-    if (refreshInFlight) return;
-    refreshInFlight = true;
+    if (busy) return;
+    const id = ++refreshId;
     try {
       const status = await sendMessage("sync:getStatus", { refreshRemote });
-      renderStatus(status);
+      if (id === refreshId) renderStatus(status);
     } catch (err) {
+      if (id !== refreshId) return;
       console.error("Failed to load popup sync status", err);
       if (stateEl) {
         stateEl.textContent = "Синхронизация недоступна";
@@ -209,8 +209,6 @@ export function createPopupSyncController({
         metaEl.textContent = "";
         metaEl.removeAttribute("data-kind");
       }
-    } finally {
-      refreshInFlight = false;
     }
   }
 
@@ -228,12 +226,25 @@ export function createPopupSyncController({
     refresh({ refreshRemote: false });
   }, AUTO_REFRESH_MS);
 
-  async function runAction(action, message, afterLocalChange = false) {
+  async function runAction(label, action, message) {
+    if (busy) return;
+    busy = true;
+    ++refreshId;
+    buttons.forEach(button => { button.disabled = true; });
+    showProgress(label);
+    const started = performance.now();
+    const tick = () => {
+      if (!metaEl) return;
+      metaEl.textContent = Math.floor((performance.now() - started) / 1000) + " с";
+      metaEl.title = "Прошло времени";
+      metaEl.dataset.kind = "busy";
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
     try {
-      setBusy(true);
       const result = await action();
-      await refresh({ refreshRemote: true });
-      if (afterLocalChange && (result?.playlistImported || result?.driveImported || result?.restored)) {
+      if (result?.playlistImported || result?.driveImported || result?.restored) {
+        showProgress("Обновляем списки…");
         await refreshState();
       }
       const outcome = message(result);
@@ -242,15 +253,21 @@ export function createPopupSyncController({
       setStatus(text, kind, 2200);
     } catch (err) {
       console.error("Popup sync action failed", err);
-      await refresh();
       setStatus("Не удалось выполнить синхронизацию", "error", 3000);
     } finally {
-      setBusy(false);
+      window.clearInterval(timer);
+      busy = false;
+      buttons.forEach(button => { button.disabled = false; });
+      if (metaEl) metaEl.textContent = "";
+      if (stateEl) stateEl.dataset.kind = "";
+      // The action already contacted Drive and persisted the resulting status.
+      void refresh();
     }
   }
 
   pullBtn?.addEventListener("click", () => {
     runAction(
+      "Объединяем списки…",
       () => sendMessage("sync:pullRemote"),
       result => {
         if (!isBenignSyncError(result?.driveReason) && result.driveReason !== "local-pending") {
@@ -259,46 +276,46 @@ export function createPopupSyncController({
         if (result.driveReason === "no-drive-remote") return "Облачной версии списков пока нет";
         if (result.driveReason === "local-pending") return "Локальные изменения ожидают отправки";
         return result.playlistImported ? "Списки объединены" : "Списки уже актуальны";
-      },
-      true
+      }
     );
   });
 
   pushBtn?.addEventListener("click", () => {
     runAction(
+      "Отправляем списки…",
       () => sendMessage("sync:pushLocal"),
       result => result?.drivePushed
         ? "Списки отправлены в облако"
         : result?.driveReason === "unchanged"
           ? "Списки уже актуальны"
-          : { text: friendlySyncError(result?.driveReason), kind: "error" },
-      true
+          : { text: friendlySyncError(result?.driveReason), kind: "error" }
     );
   });
 
   replaceBtn?.addEventListener("click", () => {
     if (!window.confirm("Заменить локальные списки и настройки облачной версией? Несохранённые изменения будут заменены.")) return;
     runAction(
+      "Загружаем списки…",
       () => sendMessage("sync:replaceLocalFromRemote"),
       (result) => result?.playlistImported
         ? "Локальные списки заменены из облака"
-        : { text: friendlySyncError(result?.driveReason), kind: "error" },
-      true
+        : { text: friendlySyncError(result?.driveReason), kind: "error" }
     );
   });
 
   restoreBtn?.addEventListener("click", () => {
     runAction(
+      "Загружаем версии…",
       async () => {
         const hash = await chooseCloudVersion(sendMessage);
+        if (hash) showProgress("Восстанавливаем списки…");
         return hash ? sendMessage("sync:restoreCloudVersion", { hash }) : { cancelled: true };
       },
       (result) =>
         result?.cancelled ? "Восстановление отменено" : result?.restored
           ? "Откат выполнен"
           : { text: result?.reason === "no-playlist-backup"
-              ? "Резервная версия не найдена" : friendlySyncError(result?.reason), kind: "error" },
-      true
+              ? "Резервная версия не найдена" : friendlySyncError(result?.reason), kind: "error" }
     );
   });
 

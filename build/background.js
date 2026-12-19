@@ -793,6 +793,11 @@ function removalEvents(state, known = null) {
   };
   for (const item of state.queueRemovals) add(item.id, item.listId, item.removedAt);
   for (const item of state.deletedHistory) add(item.id, item.listId, item.deletedAt);
+  for (const item of state.history) {
+    if (item.listId && !state.lists[item.listId]?.freeze) {
+      add(item.id, item.listId, item.watchedAt);
+    }
+  }
   return keys;
 }
 function reconcileMembership(local, remote, base) {
@@ -1388,28 +1393,29 @@ function encodePlaylistSnapshot(snapshot) {
 function encodePlaylistSnapshots(snapshots = []) {
   return snapshots.slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT).map((snapshot) => encodePlaylistSnapshot(snapshot)).filter(Boolean);
 }
-function parseDrivePlaylistSnapshot(raw) {
-  if (!raw?.state?.lists?.default || !Array.isArray(raw.state.lists.default.queue) || raw.manifest?.version !== SYNC_FORMAT_VERSION || !raw.manifest.hash) return null;
+function parseDrivePlaylistSnapshot(raw, legacy) {
+  const manifest = raw?.manifest || {};
+  if (!Array.isArray(raw?.state?.lists?.default?.queue) || (manifest.version ?? (legacy ? SYNC_FORMAT_VERSION : null)) !== SYNC_FORMAT_VERSION) return null;
   const state = buildSyncState(raw.state);
-  const hash = getSyncStateFingerprint(state);
-  const manifest = raw.manifest && typeof raw.manifest === "object" ? raw.manifest : {};
-  if (manifest.hash !== hash) {
-    return null;
+  const hash = hashString(JSON.stringify(state));
+  if (manifest.hash !== hash && manifest.hash !== hashString(JSON.stringify(raw.state))) {
+    if (!legacy || manifest.hash != null || !Array.isArray(raw.state.listOrder)) return null;
+    if (Object.values(raw.state.lists).some((list) => !Array.isArray(list?.queue) || list.queue.some((entry) => !entry?.id))) return null;
   }
   return {
-    manifest: { ...manifest, hash },
+    manifest: { ...manifest, version: SYNC_FORMAT_VERSION, hash },
     state,
     updatedAt: normalizeSyncTimestamp(manifest.updatedAt),
     hash
   };
 }
-function parseDrivePayload(raw) {
+function parseDrivePayload(raw, { legacy = false } = {}) {
   if (!raw || typeof raw !== "object" || raw.version !== DRIVE_SYNC_VERSION) {
     return null;
   }
-  const playlist = parseDrivePlaylistSnapshot(raw.playlist);
+  const playlist = parseDrivePlaylistSnapshot(raw.playlist, legacy);
   if (!playlist) return null;
-  const playlistBackups = Array.isArray(raw.playlistBackups) ? raw.playlistBackups.map((item) => parseDrivePlaylistSnapshot(item)).filter(Boolean).slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT) : [];
+  const playlistBackups = Array.isArray(raw.playlistBackups) ? raw.playlistBackups.map((item) => parseDrivePlaylistSnapshot(item, legacy)).filter(Boolean).slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT) : [];
   const updatedAt = normalizeSyncTimestamp(raw.updatedAt) || normalizeSyncTimestamp(playlist.updatedAt);
   return {
     updatedAt,
@@ -1917,30 +1923,48 @@ async function readReplica(file, interactive) {
     { interactive }
   );
   const raw = await response.json();
-  const payload = parseDrivePayload(raw);
-  if (!payload) throw new Error("invalid-drive-snapshot");
-  if (file.name === DRIVE_SYNC_FILE_NAME) {
-    payload.clock = { [`legacy_${file.id}`]: Number(file.version) || 1 };
+  const legacy = file.name === DRIVE_SYNC_FILE_NAME;
+  const payload = parseDrivePayload(raw, { legacy });
+  if (!payload && (legacy || !raw?.clock)) throw new Error("invalid-drive-snapshot");
+  if (legacy) {
+    payload.clock = legacyClock(file);
   } else {
-    if (file.name !== replicaName(payload.deviceId) || !raw.clock?.[payload.deviceId] || !Object.entries(raw.clock).every(([id, n]) => /^(drive|legacy)_[\w-]+$/.test(id) && Number.isSafeInteger(n) && n > 0)) {
+    if (file.name !== replicaName(raw.deviceId) || !raw.clock?.[raw.deviceId] || !Object.entries(raw.clock).every(([id, n]) => (
+      // Drive file IDs are opaque. Only installation IDs are generated here.
+      /^(drive_[\w-]+|legacy_.+)$/.test(id) && Number.isSafeInteger(n) && n > 0
+    ))) {
       throw new Error("invalid-drive-replica");
     }
+    if (!payload) return { invalid: true, clock: raw.clock };
     payload.clock = raw.clock;
   }
   if (file.version) cache.set(file.id, { version: file.version, payload });
   return payload;
 }
+function legacyClock(file) {
+  return { [`legacy_${file.id}`]: Number(file.version) || 1 };
+}
 async function readDrivePayload({ interactive = false, deviceId, knownFiles } = {}) {
   const files = await listDriveFiles(interactive);
   const legacy = files.find((file) => file.name === DRIVE_SYNC_FILE_NAME);
-  const active = files.filter((file) => file === legacy || file.name?.startsWith(REPLICA_PREFIX));
+  const active = files.filter((file) => file === legacy || file.name?.startsWith(REPLICA_PREFIX) && file.name.endsWith(".json"));
   const signature = active.length && active.every((file) => file.version) ? JSON.stringify(active.map((file) => [file.id, file.version])) : null;
   if (signature && signature === knownFiles) return { unchanged: true };
-  const replicas = await Promise.all(active.map((file) => readReplica(file, interactive)));
+  const devices = active.filter((file) => file !== legacy);
+  const results = await Promise.all(devices.map((file) => readReplica(file, interactive)));
+  const replicas = results.filter((item) => !item.invalid);
+  for (const item of results.filter((item2) => item2.invalid)) {
+    if (!replicas.some((other) => covers(other.clock, item.clock) && !covers(item.clock, other.clock))) {
+      throw new Error("invalid-drive-snapshot");
+    }
+  }
+  if (legacy && (!legacy.version || !replicas.some((item) => covers(item.clock, legacyClock(legacy))))) {
+    replicas.push(await readReplica(legacy, interactive));
+  }
   return {
     signature,
     file: active[0] || null,
-    ownFile: active.find((file) => file.name === replicaName(deviceId)) || null,
+    ownFile: devices.find((file, i) => !results[i].invalid && file.name === replicaName(deviceId)) || null,
     payload: combineReplicas(replicas)
   };
 }

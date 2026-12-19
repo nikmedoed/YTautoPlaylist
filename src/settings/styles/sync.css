@@ -158,3 +158,15 @@
     flex: 1 1 calc(50% - 0.5rem);
   }
 }
+
+.sync-actions .sync-action-button[hidden],
+#syncStatus[hidden] {
+  display: none;
+}
+
+#syncProgress:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.5rem;
+}

@@ -83,7 +83,8 @@ try {
   const snapshot = buildSyncSnapshot({
     lists: { default: { queue }, keep: { name: "Before", queue: [] } },
   }, { updatedAt: Date.now() + 86400000, deviceId: "legacy" });
-  put("old", DRIVE_SYNC_FILE_NAME, { version: 1, playlist: snapshot, playlistBackups: [] });
+  // The shared-file reader used to accept files without manifest metadata.
+  put("old.file~1", DRIVE_SYNC_FILE_NAME, { version: 1, playlist: { state: snapshot.state }, playlistBackups: [] });
   for (const store of [a, b, c]) {
     use(store);
     assert.equal((await pull()).imported, true);
@@ -219,6 +220,23 @@ try {
   assert.ok((await ids()).includes("preserve001"));
   assert.ok(c[SYNC_BASELINE_STORAGE_KEY].lists.default.queue.every(e => !e.title));
   console.log("Three-way sync keeps deletions after both backup and removal logs rotate");
+
+  const obsolete = [...drive.values()].find(file => file.payload.deviceId &&
+    file.payload.deviceId !== [...drive.values()].at(-1).payload.deviceId &&
+    [...drive.values()].some(other => other.payload.clock?.[file.payload.deviceId] ===
+      file.payload.clock[file.payload.deviceId] && other.id !== file.id));
+  assert.ok(obsolete);
+  const damaged = structuredClone(obsolete.payload);
+  damaged.playlist.manifest.hash = "mismatch";
+  put(obsolete.id, obsolete.name, damaged);
+  const expected = await ids();
+  use({});
+  assert.equal((await pull()).imported, true);
+  assert.deepEqual(await ids(), expected);
+  use(c);
+  assert.equal((await pushLocalDriveSyncNow()).reason, "unchanged");
+  assert.equal(drive.get(obsolete.id).payload.playlist.manifest.hash, "mismatch");
+  console.log("A verified successor keeps sync working despite a damaged obsolete device file");
 
   await addVideos([{ id: "unpublished" }], "default");
   const before = writes;

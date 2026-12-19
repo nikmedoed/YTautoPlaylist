@@ -4,7 +4,7 @@ import { getToken, clearToken } from "../../auth.js";
 import { DRIVE_SYNC_FILE_NAME } from "./constants.js";
 import { parseDrivePayload } from "./driveSyncPayload.js";
 
-import { combineReplicas } from "./driveReplicas.js";
+import { combineReplicas, covers } from "./driveReplicas.js";
 
 const REPLICA_PREFIX = "ytautoplaylist-device-";
 const cache = new Map();
@@ -99,20 +99,27 @@ async function readReplica(file, interactive) {
     { cache: "no-store" }, { interactive }
   );
   const raw = await response.json();
-  const payload = parseDrivePayload(raw);
-  if (!payload) throw new Error("invalid-drive-snapshot");
-  if (file.name === DRIVE_SYNC_FILE_NAME) {
-    payload.clock = { [`legacy_${file.id}`]: Number(file.version) || 1 };
+  const legacy = file.name === DRIVE_SYNC_FILE_NAME;
+  const payload = parseDrivePayload(raw, { legacy });
+  if (!payload && (legacy || !raw?.clock)) throw new Error("invalid-drive-snapshot");
+  if (legacy) {
+    payload.clock = legacyClock(file);
   } else {
-    if (file.name !== replicaName(payload.deviceId) || !raw.clock?.[payload.deviceId] ||
+    if (file.name !== replicaName(raw.deviceId) || !raw.clock?.[raw.deviceId] ||
         !Object.entries(raw.clock).every(([id, n]) =>
-          /^(drive|legacy)_[\w-]+$/.test(id) && Number.isSafeInteger(n) && n > 0)) {
+          // Drive file IDs are opaque. Only installation IDs are generated here.
+          /^(drive_[\w-]+|legacy_.+)$/.test(id) && Number.isSafeInteger(n) && n > 0)) {
       throw new Error("invalid-drive-replica");
     }
+    if (!payload) return { invalid: true, clock: raw.clock };
     payload.clock = raw.clock;
   }
   if (file.version) cache.set(file.id, { version: file.version, payload });
   return payload;
+}
+
+function legacyClock(file) {
+  return { [`legacy_${file.id}`]: Number(file.version) || 1 };
 }
 
 export async function readDrivePayload({ interactive = false, deviceId, knownFiles } = {}) {
@@ -120,15 +127,28 @@ export async function readDrivePayload({ interactive = false, deviceId, knownFil
   // Older releases could create several identically named files on first use.
   // Read the most recently modified legacy copy, never patch it.
   const legacy = files.find(file => file.name === DRIVE_SYNC_FILE_NAME);
-  const active = files.filter(file => file === legacy || file.name?.startsWith(REPLICA_PREFIX));
+  const active = files.filter(file => file === legacy ||
+    (file.name?.startsWith(REPLICA_PREFIX) && file.name.endsWith(".json")));
   const signature = active.length && active.every(file => file.version)
     ? JSON.stringify(active.map(file => [file.id, file.version])) : null;
   if (signature && signature === knownFiles) return { unchanged: true };
-  const replicas = await Promise.all(active.map(file => readReplica(file, interactive)));
+  const devices = active.filter(file => file !== legacy);
+  const results = await Promise.all(devices.map(file => readReplica(file, interactive)));
+  const replicas = results.filter(item => !item.invalid);
+  // A damaged obsolete copy cannot block a verified successor. Never
+  // discard an unobserved change or patch a file we couldn't validate.
+  for (const item of results.filter(item => item.invalid)) {
+    if (!replicas.some(other => covers(other.clock, item.clock) && !covers(item.clock, other.clock))) {
+      throw new Error("invalid-drive-snapshot");
+    }
+  }
+  if (legacy && (!legacy.version || !replicas.some(item => covers(item.clock, legacyClock(legacy))))) {
+    replicas.push(await readReplica(legacy, interactive));
+  }
   return {
     signature,
     file: active[0] || null,
-    ownFile: active.find(file => file.name === replicaName(deviceId)) || null,
+    ownFile: devices.find((file, i) => !results[i].invalid && file.name === replicaName(deviceId)) || null,
     payload: combineReplicas(replicas),
   };
 }

@@ -5,7 +5,7 @@ import {
 } from "./constants.js";
 import {
   buildSyncState,
-  getSyncStateFingerprint,
+  hashString,
   normalizeSyncTimestamp,
   SYNC_FORMAT_VERSION,
 } from "./syncSnapshotCore.js";
@@ -26,33 +26,39 @@ export function encodePlaylistSnapshots(snapshots = []) {
     .filter(Boolean);
 }
 
-function parseDrivePlaylistSnapshot(raw) {
-  if (!raw?.state?.lists?.default || !Array.isArray(raw.state.lists.default.queue) ||
-      raw.manifest?.version !== SYNC_FORMAT_VERSION || !raw.manifest.hash) return null;
+function parseDrivePlaylistSnapshot(raw, legacy) {
+  const manifest = raw?.manifest || {};
+  if (!Array.isArray(raw?.state?.lists?.default?.queue) ||
+      (manifest.version ?? (legacy ? SYNC_FORMAT_VERSION : null)) !== SYNC_FORMAT_VERSION) return null;
+
+  // Writers sign the serialized state. Normalization can change between
+  // releases, so check the original bytes before migrating to today's schema.
   const state = buildSyncState(raw.state);
-  const hash = getSyncStateFingerprint(state);
-  const manifest =
-    raw.manifest && typeof raw.manifest === "object" ? raw.manifest : {};
-  if (manifest.hash !== hash) {
-    return null;
+  const hash = hashString(JSON.stringify(state));
+  if (manifest.hash !== hash && manifest.hash !== hashString(JSON.stringify(raw.state))) {
+    // Early shared files had no mandatory checksum. Never extend this
+    // compatibility path to device files or to a mismatched checksum.
+    if (!legacy || manifest.hash != null || !Array.isArray(raw.state.listOrder)) return null;
+    if (Object.values(raw.state.lists).some(list =>
+      !Array.isArray(list?.queue) || list.queue.some(entry => !entry?.id))) return null;
   }
   return {
-    manifest: { ...manifest, hash },
+    manifest: { ...manifest, version: SYNC_FORMAT_VERSION, hash },
     state,
     updatedAt: normalizeSyncTimestamp(manifest.updatedAt),
     hash,
   };
 }
 
-export function parseDrivePayload(raw) {
+export function parseDrivePayload(raw, { legacy = false } = {}) {
   if (!raw || typeof raw !== "object" || raw.version !== DRIVE_SYNC_VERSION) {
     return null;
   }
-  const playlist = parseDrivePlaylistSnapshot(raw.playlist);
+  const playlist = parseDrivePlaylistSnapshot(raw.playlist, legacy);
   if (!playlist) return null;
   const playlistBackups = Array.isArray(raw.playlistBackups)
     ? raw.playlistBackups
-        .map((item) => parseDrivePlaylistSnapshot(item))
+        .map((item) => parseDrivePlaylistSnapshot(item, legacy))
         .filter(Boolean)
         .slice(0, DRIVE_PLAYLIST_BACKUP_LIMIT)
     : [];

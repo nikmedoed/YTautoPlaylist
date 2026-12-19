@@ -1,5 +1,6 @@
 import assert from 'assert';
-import { mergeSyncStatesConservatively } from '../src/store/index.js';
+import { makePlaylistBaseline } from '../src/store/state/syncBaseline.js';
+import { buildSyncState, mergeSyncStatesConservatively } from '../src/store/index.js';
 
 {
   const merged = mergeSyncStatesConservatively(
@@ -282,4 +283,18 @@ import { mergeSyncStatesConservatively } from '../src/store/index.js';
   assert.strictEqual(merged.deletedLists.obsolete, 5000);
   assert.deepStrictEqual(merged.listOrder, ['default']);
   console.log('playlist sync tombstones prevent deleted lists from returning');
+}
+
+{
+  const id = 'watched0001';
+  const original = buildSyncState({});
+  const collected = buildSyncState({
+    lists: { default: { queue: [{ id, addedAt: 999 }, { id: 'unrelated01', addedAt: 1 }] } },
+  });
+  const watched = buildSyncState({ history: [{ id, listId: 'default', watchedAt: 2, addedAt: 1 }] });
+  const merge = base => mergeSyncStatesConservatively(collected, watched, makePlaylistBaseline(base))
+    .lists.default.queue.map(entry => entry.id);
+  assert.deepStrictEqual(merge(original), ['unrelated01']);
+  assert.deepStrictEqual(merge(watched), [id, 'unrelated01']);
+  console.log('A new watch event beats concurrent collection, but allows a subsequent re-add');
 }
