@@ -2,6 +2,12 @@
 import assert from "node:assert/strict";
 import { createPopupSyncController } from "../src/popup/modules/sync/index.js";
 
+function deferredResponse() {
+  let resolve;
+  const promise = new Promise(onResolve => { resolve = onResolve; });
+  return { promise, resolve };
+}
+
 const previousWindow = globalThis.window;
 const intervals = new Set();
 globalThis.window = {
@@ -12,8 +18,8 @@ try {
   const stateEl = { dataset: {}, setAttribute() {} };
   const metaEl = { dataset: {} };
   const pushBtn = { setAttribute() {}, addEventListener(_, fn) { this.click = fn; } };
-  const pending = Promise.withResolvers();
-  const stale = Promise.withResolvers();
+  const pending = deferredResponse();
+  const stale = deferredResponse();
   const calls = [];
   const messages = [];
   const controller = createPopupSyncController({
