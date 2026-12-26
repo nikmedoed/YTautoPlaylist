@@ -244,7 +244,6 @@ export async function schedulePlaylistSync(
     pending: true,
     pendingSince,
     flushAfter: dueAt,
-    lastError: null,
   }, payload);
   await scheduleSyncAlarm(dueAt);
 }
@@ -281,7 +280,6 @@ export async function writePendingPlaylistSync(stateInput = null, options = {}) 
     pending: true,
     pendingSince: localMeta.pendingSince || now,
     flushAfter: null,
-    lastError: null,
   });
   return {
     wrote: false,

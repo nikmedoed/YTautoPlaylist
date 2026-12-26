@@ -22,13 +22,14 @@ try {
   const stale = deferredResponse();
   const calls = [];
   const messages = [];
+  let status = {};
   const controller = createPopupSyncController({
     stateEl, metaEl, pushBtn,
     sendMessage(type, options) {
       calls.push(type);
       if (type === "sync:pushLocal") return pending.promise;
       assert.equal(options.refreshRemote, false);
-      return calls.length === 1 ? stale.promise : {};
+      return calls.length === 1 ? stale.promise : status;
     },
     setStatus(text) { messages.push(text); },
   });
@@ -49,6 +50,12 @@ try {
   assert.equal(pushBtn.disabled, false);
   assert.notEqual(stateEl.dataset.kind, "busy");
   assert.deepEqual(messages, ["Списки отправлены в облако"]);
+  status = { playlist: { pending: true, lastError: "OAuth2 request failed: Connection failed (-105)." } };
+  await controller.refresh();
+  assert.match(stateEl.textContent, /DNS.*105/);
+  status = { playlist: { pending: false }, drive: { remoteUpdatedAt: Date.now() } };
+  await controller.refresh();
+  assert.notEqual(stateEl.dataset.kind, "error");
 } finally {
   if (previousWindow === undefined) delete globalThis.window;
   else globalThis.window = previousWindow;

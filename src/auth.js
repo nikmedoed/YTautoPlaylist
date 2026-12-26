@@ -1,4 +1,6 @@
 // Chrome and YouTube authentication helper. Contains token retrieval and auth retry behavior for API calls.
+import { authNetworkMessage } from "./authNetwork.js";
+
 if (typeof chrome !== "undefined") {
   chrome.storage.local.set({ authStatus: false });
 }
@@ -40,29 +42,34 @@ export function signInUser() {
   });
 }
 
-export function getToken({ interactive = true } = {}) {
-  if (typeof chrome === "undefined") {
-    return Promise.reject(new Error("chrome API unavailable"));
-  }
-  if (currentToken) return Promise.resolve(currentToken);
+function requestSilentToken() {
   return new Promise((resolve, reject) => {
-    chrome.identity.getAuthToken({ interactive: false }, async (token) => {
-      if (chrome.runtime.lastError || !token) {
-        if (!interactive) {
-          reject(chrome.runtime.lastError || new Error("Auth token unavailable"));
-          return;
-        }
-        try {
-          const t = await signInUser();
-          resolve(t);
-        } catch (err) {
-          reject(err);
-        }
-      } else {
-        currentToken = token;
-        chrome.storage.local.set({ authStatus: true });
-        resolve(token);
+    chrome.identity.getAuthToken({ interactive: false }, (token) => {
+      const error = chrome.runtime.lastError;
+      if (error || !token) {
+        reject(new Error(error?.message || "Auth token unavailable"));
+        return;
       }
+      currentToken = token;
+      chrome.storage.local.set({ authStatus: true });
+      resolve(token);
     });
   });
+}
+
+export async function getToken({ interactive = true } = {}) {
+  if (typeof chrome === "undefined") throw new Error("chrome API unavailable");
+  if (currentToken) return currentToken;
+  try {
+    return await requestSilentToken();
+  } catch (error) {
+    // A network failure cannot be fixed by prompting for consent.
+    // Retry only token acquisition, never replay a Drive write.
+    if (authNetworkMessage(error)) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      return currentToken || requestSilentToken();
+    }
+    if (!interactive) throw error;
+    return signInUser();
+  }
 }

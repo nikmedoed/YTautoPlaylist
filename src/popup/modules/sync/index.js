@@ -1,9 +1,12 @@
+import { authNetworkMessage } from "../../../authNetwork.js";
 // Popup sync strip controller. Shows compact cloud status and routes account sync actions.
 import { chooseCloudVersion } from "./versions.js";
 const AUTO_REFRESH_MS = 2 * 60 * 1000;
 
 function friendlySyncError(error) {
   const text = String(error || "");
+  const networkMessage = authNetworkMessage(text);
+  if (networkMessage) return networkMessage;
   if (/incomplete-drive/.test(text)) {
     return "Drive вернул не все версии списков. Локальные изменения сохранены.";
   }

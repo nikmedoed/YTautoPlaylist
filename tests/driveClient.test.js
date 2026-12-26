@@ -44,6 +44,15 @@ try {
   await assert.rejects(findDriveFile(), (error) => error.status === 403);
   assert.equal(authRequests.length, 2);
   await clearToken();
+  const attempts = [];
+  globalThis.chrome.identity.getAuthToken = ({ interactive }, callback) => {
+    attempts.push(interactive);
+    globalThis.chrome.runtime.lastError = { message: "OAuth2 request failed: Connection failed (-105)." };
+    callback();
+    delete globalThis.chrome.runtime.lastError;
+  };
+  await assert.rejects(findDriveFile({ interactive: true }), /-105/);
+  assert.deepEqual(attempts, [false, false]);
   console.log("Drive silently refreshes expired tokens and preserves permission errors");
 } finally {
   globalThis.chrome = originalChrome;

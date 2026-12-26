@@ -53,6 +53,13 @@ function parseDuration(duration) {
   return hours * 3600 + minutes * 60 + seconds;
 }
 
+// src/authNetwork.js
+function authNetworkMessage(error) {
+  const text = String(error?.message || error || "");
+  if (!/OAuth2.*Connection failed/i.test(text)) return "";
+  return text.includes("(-105)") ? "Chrome \u043D\u0435 \u043F\u043E\u043B\u0443\u0447\u0438\u043B \u0430\u0434\u0440\u0435\u0441 Google (DNS, \u2212105). \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043C \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438." : "\u0421\u0431\u043E\u0439 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u043A Google \u043F\u0440\u0438 \u0432\u0445\u043E\u0434\u0435. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043C \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438.";
+}
+
 // src/auth.js
 if (typeof chrome !== "undefined") {
   chrome.storage.local.set({ authStatus: false });
@@ -93,31 +100,33 @@ function signInUser() {
     });
   });
 }
-function getToken({ interactive = true } = {}) {
-  if (typeof chrome === "undefined") {
-    return Promise.reject(new Error("chrome API unavailable"));
-  }
-  if (currentToken) return Promise.resolve(currentToken);
+function requestSilentToken() {
   return new Promise((resolve, reject) => {
-    chrome.identity.getAuthToken({ interactive: false }, async (token) => {
-      if (chrome.runtime.lastError || !token) {
-        if (!interactive) {
-          reject(chrome.runtime.lastError || new Error("Auth token unavailable"));
-          return;
-        }
-        try {
-          const t = await signInUser();
-          resolve(t);
-        } catch (err) {
-          reject(err);
-        }
-      } else {
-        currentToken = token;
-        chrome.storage.local.set({ authStatus: true });
-        resolve(token);
+    chrome.identity.getAuthToken({ interactive: false }, (token) => {
+      const error = chrome.runtime.lastError;
+      if (error || !token) {
+        reject(new Error(error?.message || "Auth token unavailable"));
+        return;
       }
+      currentToken = token;
+      chrome.storage.local.set({ authStatus: true });
+      resolve(token);
     });
   });
+}
+async function getToken({ interactive = true } = {}) {
+  if (typeof chrome === "undefined") throw new Error("chrome API unavailable");
+  if (currentToken) return currentToken;
+  try {
+    return await requestSilentToken();
+  } catch (error) {
+    if (authNetworkMessage(error)) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return currentToken || requestSilentToken();
+    }
+    if (!interactive) throw error;
+    return signInUser();
+  }
 }
 
 // src/youtube-api/transport.js
@@ -751,8 +760,10 @@ function friendlyErrors(status) {
     status?.settings?.lastError,
     status?.drive?.lastError
   ].filter(Boolean);
-  return raw.map((error) => {
+  return [...new Set(raw)].map((error) => {
     const text = String(error);
+    const networkMessage = authNetworkMessage(text);
+    if (networkMessage) return networkMessage;
     if (text.includes("403")) {
       return "Google Drive \u043E\u0442\u043A\u043B\u043E\u043D\u0438\u043B \u0434\u043E\u0441\u0442\u0443\u043F. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 OAuth/Drive API.";
     }

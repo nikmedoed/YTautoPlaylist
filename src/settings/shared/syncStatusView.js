@@ -1,3 +1,4 @@
+import { authNetworkMessage } from "../../authNetwork.js";
 // Settings sync status renderer. Keeps account sync messages readable while
 // preserving enough state to decide whether to pull or push.
 function formatDate(value) {
@@ -80,8 +81,10 @@ function friendlyErrors(status) {
     status?.settings?.lastError,
     status?.drive?.lastError,
   ].filter(Boolean);
-  return raw.map((error) => {
+  return [...new Set(raw)].map((error) => {
     const text = String(error);
+    const networkMessage = authNetworkMessage(text);
+    if (networkMessage) return networkMessage;
     if (text.includes("403")) {
       return "Google Drive отклонил доступ. Проверьте OAuth/Drive API.";
     }

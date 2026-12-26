@@ -3267,6 +3267,13 @@ function createCollectionAvailabilityController({
   };
 }
 
+// src/authNetwork.js
+function authNetworkMessage(error) {
+  const text = String(error?.message || error || "");
+  if (!/OAuth2.*Connection failed/i.test(text)) return "";
+  return text.includes("(-105)") ? "Chrome \u043D\u0435 \u043F\u043E\u043B\u0443\u0447\u0438\u043B \u0430\u0434\u0440\u0435\u0441 Google (DNS, \u2212105). \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043C \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438." : "\u0421\u0431\u043E\u0439 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u043A Google \u043F\u0440\u0438 \u0432\u0445\u043E\u0434\u0435. \u041F\u043E\u0432\u0442\u043E\u0440\u0438\u043C \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438.";
+}
+
 // src/popup/modules/sync/versions.js
 async function chooseCloudVersion(sendMessage2) {
   const status = await sendMessage2("sync:getStatus", { refreshRemote: true });
@@ -3314,6 +3321,8 @@ async function chooseCloudVersion(sendMessage2) {
 var AUTO_REFRESH_MS = 2 * 60 * 1e3;
 function friendlySyncError(error) {
   const text = String(error || "");
+  const networkMessage = authNetworkMessage(text);
+  if (networkMessage) return networkMessage;
   if (/incomplete-drive/.test(text)) {
     return "Drive \u0432\u0435\u0440\u043D\u0443\u043B \u043D\u0435 \u0432\u0441\u0435 \u0432\u0435\u0440\u0441\u0438\u0438 \u0441\u043F\u0438\u0441\u043A\u043E\u0432. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u044F \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u044B.";
   }
