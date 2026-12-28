@@ -5,6 +5,7 @@ import {
   CARD_MARK,
   inlinePlaylistState,
   sendMessage,
+  state,
 } from "../core/base.js";
 import {
   syncVideoCardProgress as syncVideoCardProgressBase,
@@ -245,8 +246,14 @@ export function syncInlineButtonState(button) {
 }
 
 export async function refreshInlinePlaylistState(context = {}) {
-  const presentation = await sendMessage("playlist:getState");
-  if (presentation && typeof presentation === "object") {
+  const url = window.location.href;
+  const presentation = await sendMessage("playlist:getState", {
+    includeQueueOwnership: true,
+  });
+  if (url === window.location.href && presentation && !presentation.error) {
+    if (typeof presentation.ownsPlaybackQueue === "boolean") {
+      state.ownsPlaybackQueue = presentation.ownsPlaybackQueue;
+    }
     updateInlinePlaylistState(presentation, context);
   }
 }

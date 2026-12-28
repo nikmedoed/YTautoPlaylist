@@ -6362,7 +6362,11 @@ var queueHandlers = {
   async "playlist:getState"(message, sender) {
     refreshRemoteAccountSync({ force: Boolean(message?.refreshRemote) }).catch((err) => console.warn("Background remote refresh failed", err));
     requestAccountSyncFlush();
-    return getPresentationState();
+    const presentation = await getPresentationState();
+    if (message?.includeQueueOwnership && Number.isInteger(sender?.tab?.id)) {
+      presentation.ownsPlaybackQueue = presentation.currentTabId === sender.tab.id;
+    }
+    return presentation;
   },
   async "playlist:setCurrentList"(message) {
     if (!message?.listId) return getPresentationState();
